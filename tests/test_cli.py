@@ -25,9 +25,14 @@ from accelerator_microbenchmarks.core import runner
 from accelerator_microbenchmarks.tests import test_report_utils
 import jax
 
-# Every DType value, in declaration order (pinned by test_dtypes.py), as listed
-# in dtype error messages.
-_ALL_DTYPE_NAMES = ", ".join(dtypes.DType)
+# The DType values `gemm` accepts, in declaration order (pinned by
+# test_dtypes.py), as listed in dtype error messages: every member except the
+# non-numeric bool and complex64 (excluded by its `DTYPE_CONSTRAINTS`).
+_NUMERIC_DTYPE_NAMES = ", ".join(
+    d
+    for d in dtypes.DType
+    if d not in (dtypes.DType.BOOL, dtypes.DType.COMPLEX64)
+)
 # The DType values `hbm` and the reduction collectives accept: every member
 # except bool and complex64 (excluded by their `DTYPE_CONSTRAINTS`) and the
 # sub-byte int4 and float4_e2m1fn (`ALLOW_SUB_BYTE_DTYPES = False`). Named
@@ -521,7 +526,7 @@ benchmark:
 """,
           (
               rf"^in_dtype: Invalid dtype 'fp8'\. Supported dtypes for"
-              rf" in_dtype: {_ALL_DTYPE_NAMES}$"
+              rf" in_dtype: {_NUMERIC_DTYPE_NAMES}$"
           ),
       ),
       (
@@ -584,7 +589,7 @@ benchmark:
 
   @parameterized.named_parameters(
       ("hbm_typo", "hbm", "--dtype", "bf16", _BYTE_NUMERIC_DTYPE_NAMES),
-      ("gemm_in_dtype_typo", "gemm", "--in_dtype", "fp8", _ALL_DTYPE_NAMES),
+      ("gemm_in_dtype_typo", "gemm", "--in_dtype", "fp8", _NUMERIC_DTYPE_NAMES),
   )
   @mock.patch.object(runner, "run_benchmarks", autospec=True)
   def test_benchmark_run_invalid_dtype_choice_exits(
