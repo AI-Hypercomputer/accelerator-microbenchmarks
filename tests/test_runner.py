@@ -7,6 +7,7 @@ import tempfile
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 from accelerator_microbenchmarks.core import base
 from accelerator_microbenchmarks.core import platform
 from accelerator_microbenchmarks.core import runner
@@ -14,7 +15,7 @@ from accelerator_microbenchmarks.core import system
 import yaml
 
 
-class TestRunner(absltest.TestCase):
+class TestRunner(parameterized.TestCase):
   """Unit tests for runner.py."""
 
   def setUp(self):
@@ -225,6 +226,19 @@ class TestRunner(absltest.TestCase):
     with mock.patch.object(runner.jax.distributed, "initialize") as mock_init:
       runner.init_jax_distributed(distributed=False)
       mock_init.assert_not_called()
+
+  def test_init_jax_distributed_propagates_devices_error(self):
+    with (
+        mock.patch.object(runner.jax.distributed, "initialize", autospec=True),
+        mock.patch.object(
+            runner.jax,
+            "devices",
+            autospec=True,
+            side_effect=RuntimeError("coordinator timeout"),
+        ),
+    ):
+      with self.assertRaisesRegex(RuntimeError, "coordinator timeout"):
+        runner.init_jax_distributed()
 
   # Fake registry for the standalone-init tests: `requires_ici` per name.
   _FAKE_REQUIRES_ICI = {
@@ -501,6 +515,191 @@ class TestRunner(absltest.TestCase):
                     xprof_config=expected_xprof_cfg,
                 )
                 mock_export.assert_called_once()
+
+  def _make_mock_v6e_benchmark_cls(self, *, benchmark_raises: bool = False):
+    """Builds a mock v6e PlatformInfo and autospecced benchmark class."""
+    mock_platform = platform.PlatformInfo(
+        tpu_type=system.TpuVersion.V6E,
+        topology="4x8",
+        total_devices=32,
+        local_devices=4,
+        process_count=8,
+        process_index=0,
+        slice_count=1,
+        slice_index=0,
+        python_version="3.11.0",
+        jax_version="0.4.30",
+        jaxlib_version="0.4.30",
+        libtpu_version="0.1.dev20240101",
+    )
+    mock_bench_instance = mock.create_autospec(
+        base.BaseBenchmark, instance=True
+    )
+    if benchmark_raises:
+      mock_bench_instance.run.side_effect = RuntimeError("benchmark failed")
+    else:
+      mock_bench_instance.run.return_value = base.BenchmarkResult(
+          metadata=base.BenchmarkMetadata(
+              benchmark_name="dummy",
+              test_name="dummy_test",
+              start_time="now",
+              end_time="then",
+              params={},
+              platform_info=mock_platform,
+              hardware_spec=system.V6E_HARDWARE_SPEC,
+          ),
+          metrics={"avg_ms": 1.0},
+          timings=base.BenchmarkTimings(
+              wall_clock=base.WallClockTimings(durations_ms=[1.0])
+          ),
+      )
+    mock_bench_instance.get_run_identifier.return_value = "run_1"
+    mock_bench_cls = mock.create_autospec(base.BaseBenchmark)
+    mock_bench_cls.return_value = mock_bench_instance
+    mock_bench_cls.requires_ici = False
+    return mock_platform, mock_bench_cls
+
+  def _patch_run_benchmarks_deps(
+      self,
+      *,
+      process_count,
+      process_idx,
+      platform_info,
+      benchmark_cls,
+      calls=None,
+  ):
+    """Patches run_benchmarks external dependencies with autospecced mocks."""
+    self.enter_context(
+        mock.patch.object(runner, "set_xla_flags", autospec=True)
+    )
+    self.enter_context(
+        mock.patch.object(
+            runner.standalone_host, "configure_standalone_host", autospec=True
+        )
+    )
+    self.enter_context(
+        mock.patch.object(runner, "init_jax_distributed", autospec=True)
+    )
+    self.enter_context(
+        mock.patch.object(
+            runner.jax,
+            "process_count",
+            autospec=True,
+            return_value=process_count,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            runner.jax,
+            "process_index",
+            autospec=True,
+            return_value=process_idx,
+        )
+    )
+    self.enter_context(
+        mock.patch.object(
+            runner.platform,
+            "get_platform_info",
+            autospec=True,
+            return_value=platform_info,
+        )
+    )
+    mock_report = self.enter_context(
+        mock.patch.object(runner.report, "report_results", autospec=True)
+    )
+    mock_sync = self.enter_context(
+        mock.patch.object(
+            runner.multihost_utils, "sync_global_devices", autospec=True
+        )
+    )
+    if calls is not None:
+      mock_report.side_effect = (
+          lambda results, output_dir=None, print_table=True: calls.append(
+              "report"
+          )
+      )
+      mock_sync.side_effect = lambda name: calls.append(f"sync:{name}")
+    self.enter_context(
+        mock.patch.object(
+            runner.registry.benchmark_registry,
+            "get_benchmark",
+            autospec=True,
+            return_value=benchmark_cls,
+        )
+    )
+    mocks = {"report": mock_report, "sync": mock_sync}
+    return mocks
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="multihost_process_0",
+          process_count=4,
+          process_idx=0,
+          standalone_host_init=False,
+          benchmark_raises=False,
+          expected_calls=["report", "sync:tpums_run_complete"],
+      ),
+      dict(
+          testcase_name="multihost_nonzero_process",
+          process_count=4,
+          process_idx=2,
+          standalone_host_init=False,
+          benchmark_raises=False,
+          expected_calls=["report", "sync:tpums_run_complete"],
+      ),
+      dict(
+          testcase_name="multihost_empty_results",
+          process_count=4,
+          process_idx=2,
+          standalone_host_init=False,
+          benchmark_raises=True,
+          expected_calls=["sync:tpums_run_complete"],
+      ),
+      dict(
+          testcase_name="single_host",
+          process_count=1,
+          process_idx=0,
+          standalone_host_init=False,
+          benchmark_raises=False,
+          expected_calls=["report"],
+      ),
+      dict(
+          testcase_name="standalone_host_init",
+          process_count=4,
+          process_idx=0,
+          standalone_host_init=True,
+          benchmark_raises=False,
+          expected_calls=["report"],
+      ),
+  )
+  def test_run_benchmarks_multihost_barrier(
+      self,
+      process_count,
+      process_idx,
+      standalone_host_init,
+      benchmark_raises,
+      expected_calls,
+  ):
+    """Verifies cross-host sync_global_devices gating and ordering."""
+    dummy_params = base.BaseBenchmarkParams(warmup_tries=1, num_runs=1)
+    mock_platform, mock_bench_cls = self._make_mock_v6e_benchmark_cls(
+        benchmark_raises=benchmark_raises
+    )
+    calls = []
+    self._patch_run_benchmarks_deps(
+        process_count=process_count,
+        process_idx=process_idx,
+        platform_info=mock_platform,
+        benchmark_cls=mock_bench_cls,
+        calls=calls,
+    )
+
+    runner.run_benchmarks(
+        tasks=[("dummy", dummy_params)],
+        output_dir=self.create_tempdir().full_path,
+        standalone_host_init=standalone_host_init,
+    )
+    self.assertEqual(calls, expected_calls)
 
   def test_run_benchmarks_with_xla_flags_file_path(self):
     """Verifies that run_benchmarks passes xla_flags_file_path to set_xla_flags."""

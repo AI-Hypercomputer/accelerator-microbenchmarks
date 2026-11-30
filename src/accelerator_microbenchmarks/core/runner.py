@@ -17,6 +17,7 @@ from accelerator_microbenchmarks.core import report
 from accelerator_microbenchmarks.core import standalone_host
 from accelerator_microbenchmarks.core import system
 import jax
+from jax.experimental import multihost_utils
 import yaml
 
 _REPO_ROOT = "third_party/py/accelerator_microbenchmarks"
@@ -153,11 +154,8 @@ def init_jax_distributed(distributed: bool = True):
       print(f"Note: jax.distributed.initialize() failed or not needed: {e}")
   else:
     print("Skipping JAX distributed initialization (standalone_host_init).")
-  try:
-    devices = jax.devices()
-    print(f"JAX devices: {len(devices)} (e.g. {devices[:4]}...)")
-  except Exception as e:
-    print(f"Error initializing JAX devices: {e}")
+  devices = jax.devices()
+  print(f"JAX devices: {len(devices)} (e.g. {devices[:4]}...)")
 
 
 def run_benchmarks(
@@ -283,5 +281,8 @@ def run_benchmarks(
         output_dir=output_dir,
         print_table=print_table,
     )
+
+  if jax.process_count() > 1 and not standalone_host_init:
+    multihost_utils.sync_global_devices("tpums_run_complete")
 
   return all_results
