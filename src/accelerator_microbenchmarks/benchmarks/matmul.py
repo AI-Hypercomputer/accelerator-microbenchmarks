@@ -889,9 +889,9 @@ class QuantizedGemmParams(MatmulShapeParams):
       default=False,
       metadata={
           "help": (
-              "If True (weight-offline), quantize B to rhs_quant_dtype once"
-              " before the timed loop; if False, quantize both A and B inside"
-              " the timed step."
+              "If True (weight-offline), quantize B to rhs_quant_dtype (and"
+              " precompute float32 RHS scales) once before the timed loop; if"
+              " False, quantize both A and B inside the timed step."
           )
       },
   )
@@ -974,10 +974,6 @@ class QuantizedGemmParams(MatmulShapeParams):
     )
     explicit_blocks = (self.block_m, self.block_k, self.block_n)
     if self.subchannel_size > 0:
-      if self.prequantize_rhs:
-        raise ValueError(
-            "prequantize_rhs=True is not supported with subchannel_size."
-        )
       if any(explicit_blocks) and not all(explicit_blocks):
         raise ValueError(
             "block_m, block_k, and block_n must all be specified together or"
@@ -1041,6 +1037,7 @@ class QuantizedGemmBenchmark(BaseGemmBenchmark[QuantizedGemmParams]):
   )
 
   _resolved_blocks: tuple[int, int, int] | None = None
+  _selected_cache_lhs: bool | None = None
 
   def get_compute_dtype(self) -> str:
     """Returns the LHS quantized dtype, which determines the MXU peak TFLOPS."""
@@ -1060,6 +1057,31 @@ class QuantizedGemmBenchmark(BaseGemmBenchmark[QuantizedGemmParams]):
         sc_size=cfg.subchannel_size,
         in_dtype=dtypes.parse_dtype(cfg.in_dtype),
         out_dtype=dtypes.parse_dtype(cfg.out_dtype),
+        quant_dtype=dtypes.parse_dtype(cfg.quant_dtype),
+        prequantize_rhs=cfg.prequantize_rhs,
+        rhs_quant_dtype=dtypes.parse_dtype(cfg.rhs_quant_dtype),
+        dequantize=cfg.dequantize,
+        dynamic=cfg.scaling == QuantScaling.DYNAMIC,
+    )
+
+  def _resolve_selected_cache_lhs(self, bm: int, bk: int, bn: int) -> bool:
+    """Returns whether cross-N-tile LHS caching is active for the blocks."""
+    cfg = self.config
+    return quantized_matmul.should_cache_quantized_lhs(
+        cfg.m,
+        cfg.k,
+        cfg.n,
+        sc_size=cfg.subchannel_size,
+        block_m=bm,
+        block_k=bk,
+        block_n=bn,
+        in_dtype=dtypes.parse_dtype(cfg.in_dtype),
+        out_dtype=dtypes.parse_dtype(cfg.out_dtype),
+        quant_dtype=dtypes.parse_dtype(cfg.quant_dtype),
+        prequantize_rhs=cfg.prequantize_rhs,
+        rhs_quant_dtype=dtypes.parse_dtype(cfg.rhs_quant_dtype),
+        dequantize=cfg.dequantize,
+        dynamic=cfg.scaling == QuantScaling.DYNAMIC,
     )
 
   def setup(self):
@@ -1073,14 +1095,16 @@ class QuantizedGemmBenchmark(BaseGemmBenchmark[QuantizedGemmParams]):
     if cfg.subchannel_size > 0:
       bm, bk, bn = self._resolve_pallas_blocks()
       self._resolved_blocks = (bm, bk, bn)
+      self._selected_cache_lhs = self._resolve_selected_cache_lhs(bm, bk, bn)
       sc_size = cfg.subchannel_size
       is_dynamic = cfg.scaling == QuantScaling.DYNAMIC
+      replicated = jax.sharding.PartitionSpec(None, None)
 
-      def per_device_pallas_fn(a, b):
+      def per_device_pallas_fn(a, b_or_qb, sf_b=None):
         with jax.named_scope(constants.MARKER):
           return quantized_matmul.quantized_matmul(
               a,
-              b,
+              b_or_qb,
               sc_size=sc_size,
               block_m=bm,
               block_k=bk,
@@ -1088,16 +1112,24 @@ class QuantizedGemmBenchmark(BaseGemmBenchmark[QuantizedGemmParams]):
               quant_dtype=quant_dtype,
               rhs_quant_dtype=rhs_quant_dtype,
               out_dtype=out_dtype,
+              prequantize_rhs=cfg.prequantize_rhs,
+              w_scales=(
+                  sf_b if (cfg.prequantize_rhs and cfg.dequantize) else None
+              ),
               dynamic=is_dynamic,
               dequantize=cfg.dequantize,
           )
 
-      replicated = jax.sharding.PartitionSpec(None, None)
+      in_specs = (
+          (replicated, replicated, jax.sharding.PartitionSpec(None, None, None))
+          if cfg.prequantize_rhs
+          else (replicated, replicated)
+      )
       self._jit_fn = jax.jit(
           jax.shard_map(
               per_device_pallas_fn,
               mesh=self.mesh,
-              in_specs=(replicated, replicated),
+              in_specs=in_specs,
               out_specs=replicated,
               check_vma=False,
           )
@@ -1105,6 +1137,7 @@ class QuantizedGemmBenchmark(BaseGemmBenchmark[QuantizedGemmParams]):
       return
 
     self._resolved_blocks = None
+    self._selected_cache_lhs = None
     both_int = jnp.issubdtype(quant_dtype, jnp.integer) and jnp.issubdtype(
         rhs_quant_dtype, jnp.integer
     )
@@ -1182,6 +1215,11 @@ class QuantizedGemmBenchmark(BaseGemmBenchmark[QuantizedGemmParams]):
       metadata["selected_block_m"] = bm
       metadata["selected_block_k"] = bk
       metadata["selected_block_n"] = bn
+      metadata["selected_cache_lhs"] = (
+          self._selected_cache_lhs
+          if self._selected_cache_lhs is not None
+          else self._resolve_selected_cache_lhs(bm, bk, bn)
+      )
     return metadata
 
   def generate_inputs(self) -> tuple[Any, ...]:
@@ -1195,17 +1233,33 @@ class QuantizedGemmBenchmark(BaseGemmBenchmark[QuantizedGemmParams]):
 
     replicated = self._replicated_sharding()
     rhs_quant_dtype = dtypes.parse_dtype(cfg.rhs_quant_dtype)
-    quantize_rhs_fn = jax.jit(
-        _quantize_per_channel,
-        static_argnames=("reduce_axis", "quant_dtype", "scaling"),
-        out_shardings=(replicated, replicated),
-    )
-    qb, sf_b = quantize_rhs_fn(
-        b,
-        reduce_axis=0,
-        quant_dtype=rhs_quant_dtype,
-        scaling=cfg.scaling,
-    )
+    if cfg.subchannel_size > 0:
+      replicated_3d = jax.sharding.NamedSharding(
+          replicated.mesh, jax.sharding.PartitionSpec(None, None, None)
+      )
+      quantize_sc_fn = jax.jit(
+          quantized_matmul.quantize_subchannel,
+          static_argnames=("sc_size", "quant_dtype", "dynamic"),
+          out_shardings=(replicated, replicated_3d),
+      )
+      qb, sf_b = quantize_sc_fn(
+          b,
+          sc_size=cfg.subchannel_size,
+          quant_dtype=rhs_quant_dtype,
+          dynamic=cfg.scaling == QuantScaling.DYNAMIC,
+      )
+    else:
+      quantize_rhs_fn = jax.jit(
+          _quantize_per_channel,
+          static_argnames=("reduce_axis", "quant_dtype", "scaling"),
+          out_shardings=(replicated, replicated),
+      )
+      qb, sf_b = quantize_rhs_fn(
+          b,
+          reduce_axis=0,
+          quant_dtype=rhs_quant_dtype,
+          scaling=cfg.scaling,
+      )
     return (a, qb, sf_b)
 
   def run_op(self, *args) -> jax.Array:
@@ -1214,7 +1268,7 @@ class QuantizedGemmBenchmark(BaseGemmBenchmark[QuantizedGemmParams]):
     return self._jit_fn(*args)
 
   def get_total_bytes(self) -> float:
-    """Returns algorithmic HBM bytes (read A, read B or B_q, write OUT)."""
+    """Returns algorithmic HBM bytes (A, B or B_q + w_scales, and OUT)."""
     cfg = self.config
     m, k, n = cfg.m, cfg.k, cfg.n
     in_bytes = dtypes.get_dtype_bytes(cfg.in_dtype)
@@ -1223,8 +1277,15 @@ class QuantizedGemmBenchmark(BaseGemmBenchmark[QuantizedGemmParams]):
         if cfg.prequantize_rhs
         else in_bytes
     )
+    scale_bytes = (
+        (k // cfg.subchannel_size) * n * 4
+        if (cfg.prequantize_rhs and cfg.dequantize and cfg.subchannel_size > 0)
+        else 0
+    )
     out_bytes = dtypes.get_dtype_bytes(cfg.out_dtype)
-    return float(m * k * in_bytes + k * n * rhs_bytes + m * n * out_bytes)
+    return float(
+        m * k * in_bytes + k * n * rhs_bytes + scale_bytes + m * n * out_bytes
+    )
 
   def get_total_flops(self) -> float:
     m, k, n = self.config.m, self.config.k, self.config.n

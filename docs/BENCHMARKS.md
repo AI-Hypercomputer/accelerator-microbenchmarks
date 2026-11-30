@@ -149,7 +149,9 @@ Throughput and bandwidth metrics follow
     `float32` when `use_scaling_factors=True`), each read or written once, for
     `gemm` and `gemm_throttling`; `chain_length ×` per-step bytes (`X + B` read,
     `X` written) for `gemm_chained` and `gemm_pulse`;
-    `A + B` (or pre-quantized `B_q`) `+ OUT` for `gemm_quantized`; and
+    `A + B` (or pre-quantized `B_q`, plus sub-channel scales when
+    `subchannel_size > 0` and `dequantize=True`) `+ OUT` for `gemm_quantized`;
+    and
     `FLOPs / intensity` (each benchmark's own byte model) for other
     `RooflineMode.COMPUTE` benchmarks. Because this uses modeled bytes (the
     compulsory minimum for `gemm` and `gemm_throttling`) rather than hardware
@@ -328,15 +330,22 @@ multiplication replicated on each device:
     offline pre-quantized `B_q` when `prequantize_rhs=True`; runs
     `jax.lax.dot_general` (`int32` accumulator for `int8`, `float32` when `A`
     is FP8), and optionally dequantizes in `float32` (`acc * (sf_a * sf_b)`)
-    before casting to `out_dtype`. When `subchannel_size > 0` (sub-channel,
-    `prequantize_rhs=False`), dispatches to the fused Pallas `quantized_matmul`
-    kernel so sub-channel quantization, MXU dots, in-loop `(dot * sf_a) * sf_b`
-    rescaling, and `float32` accumulation stay in VMEM without materializing 3D
-    reshapes or quantized intermediates in HBM.
+    before casting to `out_dtype`. When `subchannel_size > 0` (sub-channel),
+    dispatches to the fused Pallas `quantized_matmul` kernel so on-the-fly
+    quantization (or pre-quantized `B_q`, plus `[K // subchannel_size, 1, N]`
+    `float32` scales when `dequantize=True`, under `prequantize_rhs=True`), MXU
+    dots, in-loop `(dot * sf_a) * sf_b` rescaling, and `float32` accumulation
+    stay in VMEM without materializing 3D reshapes or quantized intermediates in
+    HBM; with dynamic scaling, when `N` splits across multiple tiles and VMEM
+    permits, quantized LHS sub-blocks may be cached in VMEM across `N` tiles to
+    skip repeated LHS quantization (and LHS HBM reloads when `K` is tiled).
 - **FLOPs & Traffic**: `total_flops = 2 × M × N × K` (in-scope quant/dequant
     cost is reflected in latency only); algorithmic HBM bytes =
-    `M × K × in_bytes + K × N × rhs_bytes + M × N × out_bytes` (`rhs_bytes` is
-    `rhs_quant_bytes` when `prequantize_rhs=True`, else `in_bytes`).
+    `M × K × in_bytes + K × N × rhs_bytes + scale_bytes + M × N × out_bytes`
+    (`rhs_bytes` is `rhs_quant_bytes` when `prequantize_rhs=True`, else
+    `in_bytes`; `scale_bytes` is `(K // subchannel_size) × N × 4` when
+    `prequantize_rhs=True`, `dequantize=True`, and `subchannel_size > 0`, else
+    `0`).
 - **Platform Note**: On `tpu7x`, FP8 uses the native FP8 MXU while `int8` runs
     at the `bfloat16` rate; on `v6e`, `int8` is the native fast path while FP8
     has no native MXU path and runs below `bfloat16` peak (with
@@ -355,7 +364,7 @@ multiplication replicated on each device:
 | `rhs_quant_dtype` | `str` | `` `quant_dtype` `` | Quantized RHS (`B`) operand dtype. Defaults to `quant_dtype`; also supports `"int4"` when `quant_dtype` is `float8_e4m3fn` or `float8_e5m2` (`W4A8`). |
 | `out_dtype` | `str` | `"bfloat16"` | Output tensor dtype (`"bfloat16"` or `"float32"`). |
 | `prequantize_rhs` | `bool` | `False` | When `True` (weight-offline), pre-quantizes `B` to `rhs_quant_dtype` once before the timed loop and quantizes only `A` on the fly; when `False`, quantizes both `A` and `B` inside the timed step. |
-| `subchannel_size` | `int` | `0` | Sub-channel quantization group size along `K` (`0 < subchannel_size < k`, multiple of `128` dividing `k`, e.g., `128` or `512`). `0` uses per-channel (`1 × K`) quantization. Requires `prequantize_rhs=False`. |
+| `subchannel_size` | `int` | `0` | Sub-channel quantization group size along `K` (`0 < subchannel_size < k`, multiple of `128` dividing `k`, e.g., `128` or `512`). `0` uses per-channel (`1 × K`) quantization. |
 | `block_m` | `int` | `0` | Explicit Pallas `M` tile size override (`0` = automatic hardware VMEM sizing; requires `subchannel_size > 0` and must be set together with `block_k` and `block_n`). |
 | `block_k` | `int` | `0` | Explicit Pallas `K` tile size override (`0` = automatic hardware VMEM sizing; requires `subchannel_size > 0` and must be set together with `block_m` and `block_n`). |
 | `block_n` | `int` | `0` | Explicit Pallas `N` tile size override (`0` = automatic hardware VMEM sizing; requires `subchannel_size > 0` and must be set together with `block_m` and `block_k`). |
@@ -368,8 +377,9 @@ multiplication replicated on each device:
 `roofline_tflops_limit_per_device = min(peak_tflops, intensity × peak_hbm_bw /
 1000)` with `peak_tflops` keyed by `quant_dtype`), plus `quant_dtype`,
 `rhs_quant_dtype`, `subchannel_size` (and `selected_block_m`,
-`selected_block_k`, `selected_block_n` in workload metadata when
-`subchannel_size > 0`), `prequantize_rhs`, `scaling`, and `dequantize`.
+`selected_block_k`, `selected_block_n`, `selected_cache_lhs` in workload
+metadata when `subchannel_size > 0`), `prequantize_rhs`, `scaling`, and
+`dequantize`.
 
 **Example Config (`tpums benchmark run-config`):**
 [`configs/sample_configs/gemm_quantized.yaml`](../configs/sample_configs/gemm_quantized.yaml)
