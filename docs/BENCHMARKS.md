@@ -102,7 +102,8 @@ Throughput and bandwidth metrics follow
 | `k` | `int` | `1024` | Contracting dimension `K` (columns of `op(A)` and rows of `op(B)`). |
 | `n` | `int` | `1024` | Matrix dimension `N` (columns of `op(B)` and output matrix `C_out`). |
 | `in_dtype` | `str` | `"bfloat16"` | Input operand dtype (e.g., `bfloat16`, `float8_e4m3fn`, `float32`, `int8`). Selects `peak_tflops` in `roofline_tflops_limit_per_device` (dtypes absent from the spec fall back to `bfloat16`; dtypes marked `None` omit compute roofline metrics). |
-| `out_dtype` | `str` | `"bfloat16"` | Output accumulation and result tensor data type (e.g., `bfloat16`, `float32`). |
+| `rhs_dtype` | `str` | `""` | Data type of `B` (weights); empty = `in_dtype`. E.g. `in_dtype: float8_e4m3fn` with `rhs_dtype: int4` or `float4_e2m1fn` for an FP8 x INT4 / FP4 GEMM; the compute roofline uses the wider operand's peak. |
+| `out_dtype` | `str` | `"bfloat16"` | Output accumulation, accumulator `C`, and result tensor data type (e.g., `bfloat16`, `float32`). |
 | `transpose_a` | `bool` | `False` | Transpose operand matrix `A` prior to multiplication (`shape = (k, m)` when `True`, `(m, k)` when `False`). |
 | `transpose_b` | `bool` | `False` | Transpose operand matrix `B` prior to multiplication (`shape = (n, k)` when `True`, `(k, n)` when `False`). |
 | `alpha` | `float` | `1.0` | Scalar multiplier applied to the matrix product ($$\alpha \cdot A \times B$$). |

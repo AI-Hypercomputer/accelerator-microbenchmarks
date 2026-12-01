@@ -21,6 +21,11 @@ _UNQUANTIZED_FLOAT_DTYPES = (
 )
 
 
+def _compute_dtype(lhs_dtype: str, rhs_dtype: str) -> str:
+  """The wider operand sets the MXU path (e.g. FP8 for FP8 x INT4)."""
+  return str(max(lhs_dtype, rhs_dtype, key=dtypes.get_dtype_bits))
+
+
 @dataclasses.dataclass
 class MatmulShapeParams(base.BaseBenchmarkParams):
   """Shared matrix shape, dtype, and seed parameters for GEMM benchmarks."""
@@ -68,6 +73,15 @@ class MatmulShapeParams(base.BaseBenchmarkParams):
 class GemmParams(MatmulShapeParams):
   """Configuration parameters for GEMM benchmark."""
 
+  rhs_dtype: dtypes.DType | str = base.dtype_field(
+      default="",
+      metadata={
+          "help": (
+              "Data type of B (weights); empty = in_dtype. E.g. in_dtype"
+              " float8_e4m3fn with rhs_dtype int4 for an FP8 x INT4 GEMM."
+          )
+      },
+  )
   use_scaling_factors: bool = dataclasses.field(
       default=False,
       metadata={"help": "Apply row-wise/column-wise FP8 scaling factors."},
@@ -89,6 +103,11 @@ class GemmParams(MatmulShapeParams):
       metadata={"help": "Scalar multiplier"
                         " for accumulator matrix C (beta * C)."},
   )
+
+  def __post_init__(self):
+    if not self.rhs_dtype:
+      self.rhs_dtype = self.in_dtype
+    super().__post_init__()
 
 
 TGemmConfig = TypeVar("TGemmConfig", bound=base.BaseBenchmarkParams)
@@ -184,6 +203,7 @@ class GeneralizedGemmBenchmark(BaseGemmBenchmark[TGemmParams]):
   requires_ici: bool = False
   REPORT_SCHEMA: Sequence[tuple[str, Callable[[Any], str]]] = (
       ("in_dtype", report.format_str),
+      ("rhs_dtype", report.format_str),
       ("out_dtype", report.format_str),
       ("m", report.format_str),
       ("k", report.format_str),
@@ -218,6 +238,7 @@ class GeneralizedGemmBenchmark(BaseGemmBenchmark[TGemmParams]):
                 (lhs_contracting_dim, rhs_contracting_dim),
                 ((), ()),
             ),
+            preferred_element_type=out_dtype,
         )
         if alpha != 1.0:
           out = out * alpha
@@ -238,6 +259,8 @@ class GeneralizedGemmBenchmark(BaseGemmBenchmark[TGemmParams]):
         f"ta_{self.config.transpose_a}_tb_{self.config.transpose_b}_"
         f"alpha_{self.config.alpha}"
     )
+    if self.config.rhs_dtype != self.config.in_dtype:
+      run_identifier += f"_rhs_{self.config.rhs_dtype}"
     if self.config.beta != 0.0:
       run_identifier += f"_beta_{self.config.beta}"
     if self.config.use_scaling_factors:
@@ -271,7 +294,9 @@ class GeneralizedGemmBenchmark(BaseGemmBenchmark[TGemmParams]):
     a_shape = (k, m) if transpose_a else (m, k)
     b_shape = (n, k) if transpose_b else (k, n)
     a = self._replicated_normal(k1, a_shape, in_dtype)
-    b = self._replicated_normal(k2, b_shape, in_dtype)
+    b = self._replicated_normal(
+        k2, b_shape, dtypes.parse_dtype(self.config.rhs_dtype)
+    )
 
     # Optional scaling factors
     use_sf = self.config.use_scaling_factors
@@ -280,7 +305,9 @@ class GeneralizedGemmBenchmark(BaseGemmBenchmark[TGemmParams]):
 
     use_accumulator_matrix = True if self.config.beta != 0.0 else False
     c = (
-        self._replicated_normal(k5, (m, n), in_dtype)
+        self._replicated_normal(
+            k5, (m, n), dtypes.parse_dtype(self.config.out_dtype)
+        )
         if use_accumulator_matrix
         else None
     )
@@ -309,16 +336,18 @@ class GeneralizedGemmBenchmark(BaseGemmBenchmark[TGemmParams]):
 
   def get_compute_dtype(self) -> str:
     """Return the primary data type used for compute math, to determine peak TFLOPS."""
-    return self.config.in_dtype
+    return _compute_dtype(self.config.in_dtype, self.config.rhs_dtype)
 
   def get_total_bytes(self) -> float:
     m, k, n = self.config.m, self.config.k, self.config.n
-    in_itemsize = jnp.dtype(dtypes.parse_dtype(self.config.in_dtype)).itemsize
-    out_itemsize = jnp.dtype(dtypes.parse_dtype(self.config.out_dtype)).itemsize
+    # Sub-byte dtypes (int4, float4_e2m1fn) are counted at their packed size.
+    in_itemsize = dtypes.get_dtype_bytes(self.config.in_dtype)
+    rhs_itemsize = dtypes.get_dtype_bytes(self.config.rhs_dtype)
+    out_itemsize = dtypes.get_dtype_bytes(self.config.out_dtype)
 
     # Base memory traffic: Load A (M x K) and B (K x N), Store Out (M x N)
     bytes_a = m * k * in_itemsize
-    bytes_b = k * n * in_itemsize
+    bytes_b = k * n * rhs_itemsize
     bytes_out = m * n * out_itemsize
 
     # Optional memory traffic: Load C (M x N) when accumulator matrix is used (beta != 0.0).
