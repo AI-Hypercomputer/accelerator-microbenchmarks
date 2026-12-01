@@ -117,8 +117,8 @@ class DummyDualFormatterBenchmark(base.BaseBenchmark):
 
   REPORT_SCHEMA = (
       ("dtype", report.format_str),
-      ("src_device_index", report.format_str),
-      ("dst_device_index", report.format_str),
+      ("src_device_id", report.format_str),
+      ("dst_device_id", report.format_str),
       ("wall_clock_bandwidth_per_device_gb_s", report.format_2f),
   )
   REPORT_FORMATTERS = (
@@ -538,7 +538,7 @@ class ReportTest(absltest.TestCase):
     self.assertEqual(
         report.format_device_matrix(
             pd.DataFrame([{
-                "src_device_index": 0,
+                "src_device_id": 0,
                 "wall_clock_bandwidth_per_device_gb_s": 100.0,
             }])
         ),
@@ -548,18 +548,18 @@ class ReportTest(absltest.TestCase):
     # Single-sweep (with missing pair formatted as '-')
     single_sweep_data = [
         {
-            "src_device_index": 0,
-            "dst_device_index": 1,
+            "src_device_id": 0,
+            "dst_device_id": 1,
             "wall_clock_bandwidth_per_device_gb_s": 50.0,
         },
         {
-            "src_device_index": 1,
-            "dst_device_index": 0,
+            "src_device_id": 1,
+            "dst_device_id": 0,
             "wall_clock_bandwidth_per_device_gb_s": 55.0,
         },
         {
-            "src_device_index": 2,
-            "dst_device_index": 0,
+            "src_device_id": 2,
+            "dst_device_id": 0,
             "wall_clock_bandwidth_per_device_gb_s": 60.0,
         },
     ]
@@ -612,32 +612,32 @@ class ReportTest(absltest.TestCase):
             "dtype": "bfloat16",
             "direction": "uni",
             "data_size": "1GiB",
-            "src_device_index": 0,
-            "dst_device_index": 1,
+            "src_device_id": 0,
+            "dst_device_id": 1,
             "wall_clock_bandwidth_per_device_gb_s": 80.0,
         },
         {
             "dtype": "bfloat16",
             "direction": "uni",
             "data_size": "1GiB",
-            "src_device_index": 1,
-            "dst_device_index": 0,
+            "src_device_id": 1,
+            "dst_device_id": 0,
             "wall_clock_bandwidth_per_device_gb_s": 85.0,
         },
         {
             "dtype": "float32",
             "direction": "bi",
             "data_size": "2GiB",
-            "src_device_index": 0,
-            "dst_device_index": 1,
+            "src_device_id": 0,
+            "dst_device_id": 1,
             "wall_clock_bandwidth_per_device_gb_s": 160.0,
         },
         {
             "dtype": "float32",
             "direction": "bi",
             "data_size": "2GiB",
-            "src_device_index": 1,
-            "dst_device_index": 0,
+            "src_device_id": 1,
+            "dst_device_id": 0,
             "wall_clock_bandwidth_per_device_gb_s": 165.0,
         },
     ]
@@ -656,6 +656,23 @@ class ReportTest(absltest.TestCase):
     self.assertIn("160.00", multi_matrix)
     self.assertLen(multi_matrix.split("\n\n"), 2)
 
+  def test_format_device_matrix_orders_by_device_id(self):
+    """Tests rows and columns follow numeric device id, not row order."""
+    # Non-contiguous ids, as on multi-slice; 100000 sorts after 6 numerically.
+    data = [
+        {
+            "src_device_id": src,
+            "dst_device_id": dst,
+            "wall_clock_bandwidth_per_device_gb_s": 1.0,
+        }
+        for src, dst in ((100000, 6), (6, 4), (4, 100000))
+    ]
+    matrix = report.format_device_matrix(pd.DataFrame(data))
+    header = next(
+        line.split() for line in matrix.splitlines() if "D100000" in line
+    )
+    self.assertEqual(header, ["D4", "D6", "D100000"])
+
   def test_format_device_matrix_preserves_nan_sweep_keys(self):
     """Tests format_device_matrix preserves sweep keys with None/NaN."""
     nan_sweep_data = [
@@ -663,16 +680,16 @@ class ReportTest(absltest.TestCase):
             "dtype": None,
             "direction": "uni",
             "data_size": "1GiB",
-            "src_device_index": 0,
-            "dst_device_index": 1,
+            "src_device_id": 0,
+            "dst_device_id": 1,
             "wall_clock_bandwidth_per_device_gb_s": 75.0,
         },
         {
             "dtype": None,
             "direction": "uni",
             "data_size": "1GiB",
-            "src_device_index": 1,
-            "dst_device_index": 0,
+            "src_device_id": 1,
+            "dst_device_id": 0,
             "wall_clock_bandwidth_per_device_gb_s": 80.0,
         },
     ]
@@ -757,8 +774,8 @@ class ReportTest(absltest.TestCase):
         "DummyDualFormatterBenchmark",
         params={
             "dtype": "bfloat16",
-            "src_device_index": 0,
-            "dst_device_index": 1,
+            "src_device_id": 0,
+            "dst_device_id": 1,
         },
         metrics={"wall_clock_bandwidth_per_device_gb_s": 90.0},
     )
@@ -766,8 +783,8 @@ class ReportTest(absltest.TestCase):
         "DummyDualFormatterBenchmark",
         params={
             "dtype": "bfloat16",
-            "src_device_index": 1,
-            "dst_device_index": 0,
+            "src_device_id": 1,
+            "dst_device_id": 0,
         },
         metrics={"wall_clock_bandwidth_per_device_gb_s": 95.0},
     )
@@ -1009,8 +1026,8 @@ class ReportTest(absltest.TestCase):
         params={
             "dtype": "bfloat16",
             "direction": "uni",
-            "src_device_index": 0,
-            "dst_device_index": 1,
+            "src_device_id": 0,
+            "dst_device_id": 1,
             "data_size": "128MiB",
         },
         metrics={
@@ -1050,14 +1067,14 @@ class ReportTest(absltest.TestCase):
     """Tests format_device_matrix with XProf column and empty device sets."""
     df_xprof = pd.DataFrame([
         {
-            "src_device_index": 0,
-            "dst_device_index": 1,
+            "src_device_id": 0,
+            "dst_device_id": 1,
             "wall_clock_bandwidth_per_device_gb_s": 50.0,
             "xprof_bandwidth_per_device_gb_s": 99.5,
         },
         {
-            "src_device_index": 1,
-            "dst_device_index": 0,
+            "src_device_id": 1,
+            "dst_device_id": 0,
             "wall_clock_bandwidth_per_device_gb_s": 55.0,
             "xprof_bandwidth_per_device_gb_s": 98.0,
         },
@@ -1068,8 +1085,8 @@ class ReportTest(absltest.TestCase):
 
     df_empty_devs = pd.DataFrame([
         {
-            "src_device_index": None,
-            "dst_device_index": None,
+            "src_device_id": None,
+            "dst_device_id": None,
             "wall_clock_bandwidth_per_device_gb_s": 50.0,
         }
     ])

@@ -15,6 +15,7 @@ import logging
 from typing import Any, Callable, NamedTuple, Optional, Sequence
 
 from accelerator_microbenchmarks.core import dtypes
+from accelerator_microbenchmarks.core import platform
 import jax
 from jax.experimental import multihost_utils
 import jax.numpy as jnp
@@ -146,18 +147,6 @@ def make_checksum_fn(mesh: jax.sharding.Mesh):
     )(x)
 
   return checksum_fn
-
-
-def get_device_identity(device: jax.Device) -> dict[str, Any]:
-  """Returns `device`'s identity; coords and core_on_chip are None off TPU."""
-  coords = getattr(device, "coords", None)
-  core_on_chip = getattr(device, "core_on_chip", None)
-  return {
-      "process_index": int(getattr(device, "process_index", 0)),
-      "device_id": int(device.id),
-      "coords": [int(c) for c in coords] if coords is not None else None,
-      "core_on_chip": int(core_on_chip) if core_on_chip is not None else None,
-  }
 
 
 def _read_shard_words(shard: Any) -> np.ndarray:
@@ -320,7 +309,7 @@ def _device_runs(
 
 def _device_checksum_entry(runs: _DeviceRuns) -> dict[str, Any]:
   """Returns one device's entry in `device_checksums`."""
-  identity = get_device_identity(runs.device)
+  identity = platform.DeviceIdentity.from_device(runs.device).to_dict()
   return {
       "device_id": identity["device_id"],
       "coords": identity["coords"],
@@ -431,7 +420,7 @@ def compare_gathered_checksums(
   # Each with the runs whose result is degenerate.
   degenerate_devices = [
       {
-          **get_device_identity(r.device),
+          **platform.DeviceIdentity.from_device(r.device).to_dict(),
           "degenerate_runs": [
               rc.run for rc in r.run_checksums if rc.degenerate
           ],
@@ -453,7 +442,7 @@ def compare_gathered_checksums(
       failed_runs = _failed_runs(r, global_consensus)
       if failed_runs:
         diverging.append({
-            **get_device_identity(r.device),
+            **platform.DeviceIdentity.from_device(r.device).to_dict(),
             "consensus": format_checksum(global_consensus),
             "failed_runs": failed_runs,
         })

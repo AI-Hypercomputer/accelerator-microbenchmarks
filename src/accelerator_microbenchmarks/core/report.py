@@ -159,13 +159,13 @@ def format_device_matrix(
   if df is None or df.empty:
     return ""
   if (
-      "src_device_index" not in df.columns
-      or "dst_device_index" not in df.columns
+      "src_device_id" not in df.columns
+      or "dst_device_id" not in df.columns
   ):
     return ""
 
-  src_col = "src_device_index"
-  dst_col = "dst_device_index"
+  src_col = "src_device_id"
+  dst_col = "dst_device_id"
   wall_clock_bw_col = (
       f"{constants.TimingDomain.WALL_CLOCK}_bandwidth_per_device_gb_s"
   )

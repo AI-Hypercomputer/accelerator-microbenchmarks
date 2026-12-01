@@ -518,13 +518,13 @@ class ReportGeneratorTest(parameterized.TestCase):
     """D2D rows become an N x N bandwidth matrix."""
     rows = [
         {
-            "src_device_index": "0",
-            "dst_device_index": "1",
+            "src_device_id": "0",
+            "dst_device_id": "1",
             "wall_clock_bandwidth_per_device_gb_s": "85.5",
         },
         {
-            "src_device_index": "1",
-            "dst_device_index": "0",
+            "src_device_id": "1",
+            "dst_device_id": "0",
             "wall_clock_bandwidth_per_device_gb_s": "86.2",
         },
     ]
@@ -534,6 +534,40 @@ class ReportGeneratorTest(parameterized.TestCase):
     self.assertEqual(labels, ["D0", "D1"])
     self.assertEqual(matrix_rows[0], ["-", "85.50"])
     self.assertEqual(matrix_rows[1], ["86.20", "-"])
+
+  def test_format_d2d_pairwise_matrix_skips_rows_without_device_ids(self):
+    """Rows with a missing, blank or non-finite device id are left out."""
+    rows = [
+        {
+            "src_device_id": "0",
+            "dst_device_id": "2",
+            "wall_clock_bandwidth_per_device_gb_s": "85.5",
+        },
+        {"dst_device_id": "3", "wall_clock_bandwidth_per_device_gb_s": "1"},
+        {"src_device_id": "4", "wall_clock_bandwidth_per_device_gb_s": "1"},
+        {
+            "src_device_id": "",
+            "dst_device_id": "5",
+            "wall_clock_bandwidth_per_device_gb_s": "1",
+        },
+        {
+            "src_device_id": "inf",
+            "dst_device_id": "6",
+            "wall_clock_bandwidth_per_device_gb_s": "1",
+        },
+    ]
+    labels, matrix_rows = report_generator.format_d2d_pairwise_matrix(rows)
+    self.assertEqual(labels, ["D0", "D2"])
+    self.assertEqual(matrix_rows, [["-", "85.50"], ["-", "-"]])
+
+  def test_format_d2d_pairwise_matrix_no_device_ids_returns_none(self):
+    """Rows without device ids (e.g. legacy *_device_index) give no matrix."""
+    rows = [{
+        "src_device_index": "0",
+        "dst_device_index": "1",
+        "wall_clock_bandwidth_per_device_gb_s": "85.5",
+    }]
+    self.assertIsNone(report_generator.format_d2d_pairwise_matrix(rows))
 
   @parameterized.named_parameters(
       dict(
@@ -569,8 +603,8 @@ class ReportGeneratorTest(parameterized.TestCase):
         {
             "dtype": "float32",
             "direction": "uni",
-            "src_device_index": src,
-            "dst_device_index": 1 - src,
+            "src_device_id": src,
+            "dst_device_id": 1 - src,
             "data_size": "256MiB",
             "data_size_bytes": "268435456",
             "num_runs": "5",
@@ -594,7 +628,7 @@ class ReportGeneratorTest(parameterized.TestCase):
         self.assertIn(value, report)
     # D2D leading columns come first, in schema order.
     self.assertIn(
-        "| dtype | direction | src_device_index | dst_device_index |"
+        "| dtype | direction | src_device_id | dst_device_id |"
         " data_size | data_size_bytes |",
         report_md,
     )
@@ -688,8 +722,8 @@ class ReportGeneratorTest(parameterized.TestCase):
                 "benchmark": "DeviceToDeviceBenchmark",
                 "dtype": "float32",
                 "direction": "uni",
-                "src_device_index": 0,
-                "dst_device_index": 1,
+                "src_device_id": 0,
+                "dst_device_id": 1,
                 "xprof_p50_ms": "0.3955",
                 "xprof_bandwidth_per_device_gb_s": "678.64",
                 "num_runs": "5",
@@ -698,8 +732,8 @@ class ReportGeneratorTest(parameterized.TestCase):
                 "benchmark": "DeviceToDeviceBenchmark",
                 "dtype": "float32",
                 "direction": "uni",
-                "src_device_index": 1,
-                "dst_device_index": 0,
+                "src_device_id": 1,
+                "dst_device_id": 0,
                 "xprof_p50_ms": "0.3948",
                 "xprof_bandwidth_per_device_gb_s": "679.92",
                 "num_runs": "5",
@@ -769,7 +803,7 @@ class ReportGeneratorTest(parameterized.TestCase):
         report_leading_with_raw_d2d,
     )
     self.assertIn("DeviceToDeviceBenchmark", report_leading_with_raw_d2d)
-    self.assertIn("src_device_index", report_leading_with_raw_d2d)
+    self.assertIn("src_device_id", report_leading_with_raw_d2d)
     self.assertIn("direction", report_leading_with_raw_d2d)
     self.assertNotIn("num_runs", report_leading_with_raw_d2d)
 
@@ -788,7 +822,7 @@ class ReportGeneratorTest(parameterized.TestCase):
         report_default_cols,
     )
     self.assertIn("DeviceToDeviceBenchmark", report_default_cols)
-    self.assertIn("src_device_index", report_default_cols)
+    self.assertIn("src_device_id", report_default_cols)
     self.assertIn("num_runs", report_default_cols)
 
     report_no_env = report_generator.format_consolidated_report(

@@ -6,13 +6,14 @@ from typing import Any, Callable, Optional, Sequence
 from accelerator_microbenchmarks.core import base
 from accelerator_microbenchmarks.core import constants
 from accelerator_microbenchmarks.core import dtypes
+from accelerator_microbenchmarks.core import platform
 from accelerator_microbenchmarks.core import registry
 from accelerator_microbenchmarks.core import report
 from accelerator_microbenchmarks.core import system
 from accelerator_microbenchmarks.core import utils
 import jax
-from jax.experimental import mesh_utils
 import jax.numpy as jnp
+import numpy as np
 
 
 class TransferDirection(constants.ParamEnum):
@@ -57,18 +58,18 @@ class DeviceToDeviceParams(
 
   def expand_test_cases(self) -> Sequence["DeviceToDeviceTestCaseParams"]:
     """1-to-many sweep: generates a DeviceToDeviceTestCaseParams for each (src, dst) pair."""
-    devices = list(range(len(jax.devices())))
+    device_ids = sorted(d.id for d in jax.devices())
     base_kwargs = dataclasses.asdict(self)
     cases = []
-    for src in devices:
-      for dst in devices:
+    for src in device_ids:
+      for dst in device_ids:
         if src == dst:
           continue
         cases.append(
             DeviceToDeviceTestCaseParams(
                 **base_kwargs,
-                src_device_index=src,
-                dst_device_index=dst,
+                src_device_id=src,
+                dst_device_id=dst,
             )
         )
     return cases
@@ -78,17 +79,28 @@ class DeviceToDeviceParams(
 class DeviceToDeviceTestCaseParams(DeviceToDeviceParams):
   """Concrete execution config for a single (src, dst) pair."""
 
-  src_device_index: int = dataclasses.field(
+  src_device_id: int = dataclasses.field(
       default=0,
-      metadata={"min": 0, "help": "Source local accelerator device index."},
+      metadata={
+          "min": 0,
+          "help": "Source device, as jax.Device.id (global across hosts).",
+      },
   )
-  dst_device_index: int = dataclasses.field(
+  dst_device_id: int = dataclasses.field(
       default=1,
       metadata={
           "min": 0,
-          "help": "Destination local accelerator device index.",
+          "help": "Destination device, as jax.Device.id (global across hosts).",
       },
   )
+
+  def __post_init__(self):
+    super().__post_init__()
+    if self.src_device_id == self.dst_device_id:
+      raise ValueError(
+          f"src_device_id and dst_device_id must differ (both are"
+          f" {self.src_device_id})."
+      )
 
 
 @registry.benchmark_registry.register("device_to_device")
@@ -100,8 +112,8 @@ class DeviceToDeviceBenchmark(base.BaseBenchmark[DeviceToDeviceTestCaseParams]):
   REPORT_SCHEMA: Sequence[tuple[str, Callable[[Any], str]]] = (
       ("dtype", report.format_str),
       ("direction", report.format_str),
-      ("src_device_index", report.format_str),
-      ("dst_device_index", report.format_str),
+      ("src_device_id", report.format_str),
+      ("dst_device_id", report.format_str),
       ("data_size", report.format_str),
       ("data_size_bytes", report.format_str),
       ("wall_clock_p50_ms", report.format_4f),
@@ -128,18 +140,13 @@ class DeviceToDeviceBenchmark(base.BaseBenchmark[DeviceToDeviceTestCaseParams]):
         xprof_config=xprof_config,
     )
     self._jit_fn = None
+    self._dst_device: Optional[jax.Device] = None
 
   def get_device_to_measure(self) -> jax.Device:
     """Returns the destination JAX Device to observe in D2D transfers."""
-    if self.mesh is None:
-      raise ValueError("Mesh not initialized.")
-    dst_index = self.config.dst_device_index
-    if dst_index >= self.mesh.devices.size:
-      raise ValueError(
-          f"dst_device_index ({dst_index}) exceeds mesh size"
-          f" ({self.mesh.devices.size})."
-      )
-    return self.mesh.devices.flat[dst_index]
+    if self._dst_device is None:
+      raise ValueError("setup() has not been called.")
+    return self._dst_device
 
   @property
   def requires_multihost_sync(self) -> bool:
@@ -147,34 +154,43 @@ class DeviceToDeviceBenchmark(base.BaseBenchmark[DeviceToDeviceTestCaseParams]):
     return True
 
   def get_run_identifier(self) -> str:
-    src = self.config.src_device_index
-    dst = self.config.dst_device_index
+    src = self.config.src_device_id
+    dst = self.config.dst_device_id
     direction = str(self.config.direction)
     return f"d2d_{src}_to_{dst}_{direction}_{self.config.data_size}"
 
   def setup(self):
-    num_devices = len(jax.devices())
-    devices = mesh_utils.create_device_mesh((num_devices,))
-    self.mesh = jax.sharding.Mesh(devices, ("x",))
+    # Mesh order only names positions: each run is one src -> dst transfer
+    # between two fixed devices. Sorting by id makes the mesh read in
+    # jax.devices() order. Ids are not contiguous on multi-slice, so pairs are
+    # always looked up by id and never used as mesh positions directly.
+    devices = sorted(jax.devices(), key=lambda d: d.id)
+    self.mesh = jax.sharding.Mesh(np.asarray(devices), ("x",))
+    mesh_pos_by_id = {d.id: pos for pos, d in enumerate(devices)}
 
-    mapping_str = ", ".join(
-        f"Index {idx} -> Device {dev.id} (Host {dev.process_index})"
-        for idx, dev in enumerate(self.mesh.devices.flat)
-    )
-    print(f"[D2D Mesh Mapping] {mapping_str}")
-
-    src = self.config.src_device_index
-    dst = self.config.dst_device_index
-    src_dev = self.mesh.devices.flat[src]
-    dst_dev = self.mesh.devices.flat[dst]
+    src_id = self.config.src_device_id
+    dst_id = self.config.dst_device_id
+    missing = [i for i in (src_id, dst_id) if i not in mesh_pos_by_id]
+    if missing:
+      raise ValueError(
+          f"Device id(s) {missing} not found; available jax.Device.id values:"
+          f" {sorted(mesh_pos_by_id)}."
+      )
+    # ppermute takes positions along the mesh axis, not device ids.
+    src_mesh_pos = mesh_pos_by_id[src_id]
+    dst_mesh_pos = mesh_pos_by_id[dst_id]
+    src_device = devices[src_mesh_pos]
+    self._dst_device = devices[dst_mesh_pos]
     print(
-        f"[D2D Transfer] src_index={src} -> Device {src_dev.id} (Host"
-        f" {src_dev.process_index}) | dst_index={dst} ->"
-        f" Device {dst_dev.id} (Host {dst_dev.process_index})"
+        "[D2D Transfer] src"
+        f" {platform.DeviceIdentity.from_device(src_device)} -> dst"
+        f" {platform.DeviceIdentity.from_device(self._dst_device)}"
     )
     is_bi = self.config.direction == TransferDirection.BI
 
-    perm = [(src, dst), (dst, src)] if is_bi else [(src, dst)]
+    perm = [(src_mesh_pos, dst_mesh_pos)]
+    if is_bi:
+      perm.append((dst_mesh_pos, src_mesh_pos))
 
     def ppermute_kernel(val):
       with jax.named_scope(constants.MARKER):

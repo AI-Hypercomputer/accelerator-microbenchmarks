@@ -13,7 +13,7 @@ import dataclasses
 import importlib
 import importlib.metadata
 import platform as py_platform
-from typing import Sequence
+from typing import Any, Sequence
 
 from accelerator_microbenchmarks.core import system
 import jax
@@ -130,6 +130,50 @@ def _get_topology(
 def get_device_slice_index(device: jax.Device) -> int:
   """Returns the device's DCN slice index, defaulting to 0 on single-slice/CPU."""
   return getattr(device, "slice_index", 0)
+
+
+@dataclasses.dataclass(frozen=True)
+class DeviceIdentity:
+  """Platform-neutral identity of a jax.Device.
+
+  Attributes:
+    device_id: `jax.Device.id`, unique across hosts.
+    process_index: Host process that owns the device.
+    coords: TPU chip coordinates; None off TPU.
+    core_on_chip: TPU core within the chip; None off TPU.
+  """
+
+  device_id: int
+  process_index: int
+  coords: tuple[int, ...] | None = None
+  core_on_chip: int | None = None
+
+  @classmethod
+  def from_device(cls, device: jax.Device) -> "DeviceIdentity":
+    """Reads `device`'s identity; TPU-only fields are None on other devices."""
+    coords = getattr(device, "coords", None)
+    core_on_chip = getattr(device, "core_on_chip", None)
+    return cls(
+        device_id=int(device.id),
+        process_index=int(device.process_index),
+        coords=tuple(int(c) for c in coords) if coords is not None else None,
+        core_on_chip=int(core_on_chip) if core_on_chip is not None else None,
+    )
+
+  def to_dict(self) -> dict[str, Any]:
+    """Returns the JSON/CSV form used in checksum results (coords as a list)."""
+    return {
+        "process_index": self.process_index,
+        "device_id": self.device_id,
+        "coords": list(self.coords) if self.coords is not None else None,
+        "core_on_chip": self.core_on_chip,
+    }
+
+  def __str__(self) -> str:
+    return (
+        f"Device {self.device_id} (Host {self.process_index}, coords"
+        f" {self.coords}, core {self.core_on_chip})"
+    )
 
 
 def _get_slice_count(devices: Sequence[jax.Device]) -> int:

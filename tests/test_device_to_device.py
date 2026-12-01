@@ -46,7 +46,40 @@ class DeviceToDeviceParamsTest(parameterized.TestCase):
       self.assertLen(cases, expected_pairs)
       for c in cases:
         self.assertIsInstance(c, device_to_device.DeviceToDeviceTestCaseParams)
-        self.assertNotEqual(c.src_device_index, c.dst_device_index)
+        self.assertNotEqual(c.src_device_id, c.dst_device_id)
+
+  def test_expand_test_cases_uses_device_ids(self):
+    """Verifies pairs use jax.Device.id values, which need not be 0..N-1."""
+    # Multi-slice TPU ids look like this: (slice_index + 1) * 100000 + i.
+    fake_devices = [
+        mock.Mock(id=device_id) for device_id in (200001, 100000, 200000)
+    ]
+    with mock.patch.object(
+        device_to_device.jax, "devices", return_value=fake_devices
+    ):
+      cases = device_to_device.DeviceToDeviceParams(
+          data_size="1MiB"
+      ).expand_test_cases()
+    self.assertEqual(
+        [(c.src_device_id, c.dst_device_id) for c in cases],
+        [
+            (100000, 200000),
+            (100000, 200001),
+            (200000, 100000),
+            (200000, 200001),
+            (200001, 100000),
+            (200001, 200000),
+        ],
+    )
+
+  def test_same_src_and_dst_device_id_raises_error(self):
+    """Verifies a test case cannot transfer from a device to itself."""
+    with self.assertRaisesRegex(
+        ValueError, "src_device_id and dst_device_id must differ"
+    ):
+      device_to_device.DeviceToDeviceTestCaseParams(
+          src_device_id=2, dst_device_id=2
+      )
 
   def test_expand_test_cases_attribute_propagation(self):
     """Verifies config flags propagate correctly into generated test cases."""
@@ -171,13 +204,13 @@ class DeviceToDeviceParamsTest(parameterized.TestCase):
       (device_to_device.DeviceToDeviceParams, "seed", -1, 0),
       (
           device_to_device.DeviceToDeviceTestCaseParams,
-          "src_device_index",
+          "src_device_id",
           -1,
           0,
       ),
       (
           device_to_device.DeviceToDeviceTestCaseParams,
-          "dst_device_index",
+          "dst_device_id",
           -1,
           0,
       ),
@@ -257,8 +290,8 @@ class DeviceToDeviceBenchmarkTest(parameterized.TestCase):
     times_ms = [10.0, 10.0]
     self.bm.config.data_size = units.ByteSize("1MiB")
     self.bm.config.direction = "uni"
-    self.bm.config.src_device_index = 0
-    self.bm.config.dst_device_index = 1
+    self.bm.config.src_device_id = 0
+    self.bm.config.dst_device_id = 1
     metrics = self.bm.calculate_metrics(times_ms)
     self.assertAlmostEqual(metrics["wall_clock_avg_ms"], 10.0)
     # total_bytes = 1048576 bytes
@@ -269,8 +302,8 @@ class DeviceToDeviceBenchmarkTest(parameterized.TestCase):
         metrics["wall_clock_bandwidth_per_device_gb_s"], 0.1048576
     )
     self.assertNotIn("wall_clock_bandwidth_per_chip_gb_s", metrics)
-    self.assertNotIn("src_device_index", metrics)
-    self.assertNotIn("dst_device_index", metrics)
+    self.assertNotIn("src_device_id", metrics)
+    self.assertNotIn("dst_device_id", metrics)
     self.assertNotIn("direction", metrics)
     self.assertNotIn("total_bytes_mib", metrics)
 
@@ -283,8 +316,8 @@ class DeviceToDeviceBenchmarkTest(parameterized.TestCase):
 
   def test_run_e2e(self):
     """Verify run() produces valid wall_clock_bandwidth_per_device_gb_s without per_chip bandwidth."""
-    self.bm.config.src_device_index = 0
-    self.bm.config.dst_device_index = 1
+    self.bm.config.src_device_id = 0
+    self.bm.config.dst_device_id = 1
     self.bm.config.data_size = units.ByteSize("1MiB")
     self.bm.config.warmup_tries = 1
     self.bm.config.num_runs = 2
@@ -294,11 +327,11 @@ class DeviceToDeviceBenchmarkTest(parameterized.TestCase):
     self.assertGreater(
         result.metrics["wall_clock_bandwidth_per_device_gb_s"], 0.0
     )
-    self.assertEqual(result.metadata.params["src_device_index"], 0)
-    self.assertEqual(result.metadata.params["dst_device_index"], 1)
+    self.assertEqual(result.metadata.params["src_device_id"], 0)
+    self.assertEqual(result.metadata.params["dst_device_id"], 1)
     self.assertEqual(result.metadata.params["direction"], "uni")
-    self.assertNotIn("src_device_index", result.metrics)
-    self.assertNotIn("dst_device_index", result.metrics)
+    self.assertNotIn("src_device_id", result.metrics)
+    self.assertNotIn("dst_device_id", result.metrics)
     self.assertNotIn("direction", result.metrics)
     self.assertNotIn("roofline_tflops_limit", result.metrics)
     self.assertNotIn("compute_roofline_efficiency_pct", result.metrics)
@@ -319,8 +352,8 @@ class DeviceToDeviceBenchmarkTest(parameterized.TestCase):
 
   def test_get_run_identifier(self):
     """Verify run identifier string generation."""
-    self.bm.config.src_device_index = 0
-    self.bm.config.dst_device_index = 1
+    self.bm.config.src_device_id = 0
+    self.bm.config.dst_device_id = 1
     self.bm.config.direction = device_to_device.TransferDirection.UNI
     self.bm.config.data_size = units.ByteSize("1MiB")
     self.assertEqual(self.bm.get_run_identifier(), "d2d_0_to_1_uni_1MiB")
@@ -346,23 +379,98 @@ class DeviceToDeviceBenchmarkTest(parameterized.TestCase):
         device_to_device.DeviceToDeviceTestCaseParams(),
         hardware_spec=system.TPU7X_HARDWARE_SPEC,
     )
-    with self.assertRaisesRegex(ValueError, "Mesh not initialized."):
+    with self.assertRaisesRegex(ValueError, r"setup\(\) has not been called."):
       uninitialized_bm.get_device_to_measure()
 
   def test_get_device_to_measure_initialized(self):
-    """Verify get_device_to_measure resolves destination device after setup."""
-    self.bm.config.src_device_index = 0
-    self.bm.config.dst_device_index = 1
-    self.bm.setup()
-    dev = self.bm.get_device_to_measure()
-    self.assertEqual(dev, self.bm.mesh.devices.flat[1])
+    """Verify get_device_to_measure returns the dst device, by jax.Device.id."""
+    self.bm.config.src_device_id = 1
+    self.bm.config.dst_device_id = 2
+    # Ids 1, 2, 3 at mesh positions 0, 1, 2, so an id used as a position
+    # would pick device 3.
+    with mock.patch.object(
+        device_to_device.jax, "devices", return_value=jax.devices()[1:]
+    ):
+      self.bm.setup()
+    self.assertEqual(self.bm.get_device_to_measure().id, 2)
 
-  def test_get_device_to_measure_out_of_bounds(self):
-    """Verify get_device_to_measure with invalid dst_device_index raises ValueError."""
-    self.bm.setup()
-    self.bm.config.dst_device_index = 9999
-    with self.assertRaisesRegex(ValueError, "exceeds mesh size"):
-      self.bm.get_device_to_measure()
+  @parameterized.named_parameters(
+      ("unknown_dst", 0, 9999, r"\[9999\]"),
+      ("unknown_src", 9998, 1, r"\[9998\]"),
+      ("unknown_both", 9998, 9999, r"\[9998, 9999\]"),
+  )
+  def test_setup_unknown_device_id_raises_error(self, src, dst, missing):
+    """Verify setup rejects device ids that are not in jax.devices()."""
+    self.bm.config.src_device_id = src
+    self.bm.config.dst_device_id = dst
+    with self.assertRaisesRegex(
+        ValueError,
+        rf"Device id\(s\) {missing} not found; available jax.Device.id"
+        r" values: \[0, 1, 2, 3\]",
+    ):
+      self.bm.setup()
+
+  def test_mesh_is_sorted_by_device_id(self):
+    """Verify mesh position i holds the i-th smallest jax.Device.id."""
+    with mock.patch.object(
+        device_to_device.jax,
+        "devices",
+        return_value=list(reversed(jax.devices())),
+    ):
+      self.bm.setup()
+    ids = [d.id for d in self.bm.mesh.devices.flat]
+    self.assertEqual(ids, sorted(ids))
+
+  @parameterized.product(
+      pair=((1, 3), (3, 1), (2, 3)),
+      direction=("uni", "bi"),
+  )
+  def test_transfer_routes_src_id_to_dst_id(self, pair, direction):
+    """Verify data moves from the device with src_device_id to dst_device_id.
+
+    Device 0 is left out, so ids 1, 2, 3 sit at mesh positions 0, 1, 2 and an
+    id used directly as a ppermute position would move the wrong data (or
+    fail). Each device's shard holds its own jax.Device.id, so after the
+    transfer the dst shard must hold src_device_id (and, for "bi", the src
+    shard must hold dst_device_id).
+
+    Args:
+      pair: (src_device_id, dst_device_id).
+      direction: Transfer direction.
+    """
+    src_id, dst_id = pair
+    bm = self.bm_class(
+        device_to_device.DeviceToDeviceTestCaseParams(
+            dtype="int32",
+            data_size="16B",
+            direction=direction,
+            src_device_id=src_id,
+            dst_device_id=dst_id,
+        ),
+        hardware_spec=system.TPU7X_HARDWARE_SPEC,
+    )
+    with mock.patch.object(
+        device_to_device.jax, "devices", return_value=jax.devices()[1:]
+    ):
+      bm.setup()
+    mesh_ids = [d.id for d in bm.mesh.devices.flat]
+    self.assertEqual(mesh_ids, [1, 2, 3])
+    sharding = jax.sharding.NamedSharding(
+        bm.mesh, jax.sharding.PartitionSpec("x", None)
+    )
+    data = jax.device_put(
+        jnp.asarray([[i] * 4 for i in mesh_ids], dtype=jnp.int32), sharding
+    )
+
+    out = bm.run_op(data)
+
+    received = {
+        shard.device.id: int(shard.data[0, 0])
+        for shard in out.addressable_shards
+    }
+    self.assertEqual(received[dst_id], src_id)
+    if direction == "bi":
+      self.assertEqual(received[src_id], dst_id)
 
   def test_run_op_uninitialized(self):
     """Verify run_op before setup raises ValueError."""
@@ -392,8 +500,8 @@ class DeviceToDeviceBenchmarkTest(parameterized.TestCase):
             dtype=dtype,
             data_size="1MiB",
             direction="uni",
-            src_device_index=0,
-            dst_device_index=1,
+            src_device_id=0,
+            dst_device_id=1,
         ),
         hardware_spec=system.TPU7X_HARDWARE_SPEC,
     )
@@ -420,9 +528,9 @@ class DeviceToDeviceBenchmarkTest(parameterized.TestCase):
             params={
                 "dtype": "float32",
                 "direction": "uni",
-                "src_device_index": 7783,
+                "src_device_id": 7783,
                 "data_size": units.ByteSize("1GiB"),
-                "dst_device_index": 153,
+                "dst_device_id": 153,
             },
             platform_info=test_report_utils.DEFAULT_TEST_PLATFORM_INFO,
             hardware_spec=test_report_utils.DEFAULT_TEST_HARDWARE_SPEC,
@@ -441,8 +549,8 @@ class DeviceToDeviceBenchmarkTest(parameterized.TestCase):
     expected_cols = [
         "dtype",
         "direction",
-        "src_device_index",
-        "dst_device_index",
+        "src_device_id",
+        "dst_device_id",
         "data_size",
         "data_size_bytes",
         "wall_clock_p50_ms",
@@ -501,8 +609,8 @@ class DeviceToDeviceBenchmarkTest(parameterized.TestCase):
             params={
                 "dtype": "bfloat16",
                 "direction": "uni",
-                "src_device_index": 0,
-                "dst_device_index": 1,
+                "src_device_id": 0,
+                "dst_device_id": 1,
                 "data_size": units.ByteSize("1GiB"),
             },
             platform_info=test_report_utils.DEFAULT_TEST_PLATFORM_INFO,
@@ -527,8 +635,8 @@ class DeviceToDeviceBenchmarkTest(parameterized.TestCase):
             params={
                 "dtype": "bfloat16",
                 "direction": "uni",
-                "src_device_index": 1,
-                "dst_device_index": 0,
+                "src_device_id": 1,
+                "dst_device_id": 0,
                 "data_size": units.ByteSize("1GiB"),
             },
             platform_info=test_report_utils.DEFAULT_TEST_PLATFORM_INFO,

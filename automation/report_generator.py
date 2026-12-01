@@ -148,23 +148,21 @@ def format_d2d_pairwise_matrix(
   the rows.
 
   Args:
-    rows: Device-to-device metric rows with src/dst device indices.
+    rows: Device-to-device metric rows with src/dst device ids.
 
   Returns:
     (sorted_device_labels, matrix_rows) where each cell is a formatted
     bandwidth string (e.g. '85.50') or '-' for self/missing entries, or None
-    if rows contain no valid device indices.
+    if rows contain no valid device ids.
   """
   devs = set()
   bw_map: dict[tuple[int, int], str] = {}
   use_xprof = _has_xprof_d2d_bandwidth(rows)
   for r in rows:
     try:
-      src = int(float(r.get("src_device_index", -1)))
-      dst = int(float(r.get("dst_device_index", -1)))
-    except (ValueError, TypeError):
-      continue
-    if src < 0 or dst < 0:
+      src = int(float(r["src_device_id"]))
+      dst = int(float(r["dst_device_id"]))
+    except (KeyError, ValueError, TypeError, OverflowError):
       continue
     devs.add(src)
     devs.add(dst)

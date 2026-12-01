@@ -101,8 +101,8 @@ CATEGORY_LEADING_COLUMNS: dict[str, tuple[str, ...]] = {
         "benchmark",
         "dtype",
         "direction",
-        "src_device_index",
-        "dst_device_index",
+        "src_device_id",
+        "dst_device_id",
         "data_size",
         "data_size_bytes",
         "xprof_p50_ms",
@@ -188,7 +188,7 @@ def normalize_row(
   """Returns a copy of `row` ready for aggregation.
 
   Drops the internal `_source_path` key, fills in a missing collectives
-  `topology` from `topology`, and casts D2D device indices to int.
+  `topology` from `topology`, and casts D2D device ids to int.
 
   Args:
     row: Raw summary.csv row.
@@ -206,11 +206,11 @@ def normalize_row(
       norm.setdefault("topology", topology)
 
   elif category == "device_to_device":
-    for dev_col in ("src_device_index", "dst_device_index"):
+    for dev_col in ("src_device_id", "dst_device_id"):
       if norm.get(dev_col) not in (None, ""):
         try:
           norm[dev_col] = int(float(norm[dev_col]))
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
           pass
 
   return norm

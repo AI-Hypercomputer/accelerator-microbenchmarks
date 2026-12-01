@@ -453,7 +453,7 @@ Per-channel quantized matrix multiplication replicated on each device:
 
 - **Operation**: Measures transfer bandwidth (**GB/s**) and latency (**ms**)
     across all **`N × (N - 1)` directional device pairs**
-    `(src_device_index, dst_device_index)` (`src != dst`) on single-host or
+    `(src_device_id, dst_device_id)` (`src != dst`) on single-host or
     multi-host topologies, over ICI across chips or the on-package die-to-die
     link within a dual-device chip (e.g., `tpu7x`).
 
@@ -473,9 +473,9 @@ Per-channel quantized matrix multiplication replicated on each device:
         bandwidth (`GB/s`, also printed in `stdout` as an `N × N` `src × dst`
         matrix; `"bi"` counts bytes in both directions).
 - **Benchmark Attributes**:
-    - `src_device_index` / `dst_device_index` — Positions in the
-        topology-ordered 1D mesh (`mesh_utils.create_device_mesh((N,))`, printed
-        at setup as `[D2D Mesh Mapping]`), not `device.id`.
+    - `src_device_id` / `dst_device_id` — Source and destination devices as
+        `jax.Device.id`, the same ids `jax.devices()` reports, global across
+        hosts. The `N × N` matrix is ordered by id.
     - `direction` — Active transfer direction (`"uni"` or `"bi"`).
     - `data_size` — Payload size per directional stream, as written in the
         config (e.g., `4KiB`).

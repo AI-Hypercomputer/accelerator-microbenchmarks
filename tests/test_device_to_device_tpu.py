@@ -39,8 +39,8 @@ class DeviceToDeviceTPUTest(parameterized.TestCase):
     params = dict(
         self.params,
         direction=direction,
-        src_device_index=0,
-        dst_device_index=1,
+        src_device_id=0,
+        dst_device_id=1,
     )
     config = device_to_device.DeviceToDeviceTestCaseParams(**params)
     bm = device_to_device.DeviceToDeviceBenchmark(
@@ -65,8 +65,8 @@ class DeviceToDeviceTPUTest(parameterized.TestCase):
     params = dict(
         self.params,
         direction="uni",
-        src_device_index=0,
-        dst_device_index=1,
+        src_device_id=0,
+        dst_device_id=1,
     )
     config = device_to_device.DeviceToDeviceTestCaseParams(**params)
     bm = device_to_device.DeviceToDeviceBenchmark(

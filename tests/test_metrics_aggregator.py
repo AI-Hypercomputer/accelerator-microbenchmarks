@@ -238,8 +238,8 @@ class MetricsAggregatorTest(parameterized.TestCase):
         "benchmark": "device_to_device",
         "dtype": "float32",
         "direction": "uni",
-        "src_device_index": "0",
-        "dst_device_index": "1.0",
+        "src_device_id": "0",
+        "dst_device_id": "1.0",
         "data_size": "256MiB",
         "data_size_bytes": "268435456",
         "bandwidth_per_device_gb_s": "85.5",
@@ -250,10 +250,16 @@ class MetricsAggregatorTest(parameterized.TestCase):
         "num_runs": "5",
     }
     norm = metrics_aggregator.normalize_row(raw, category="device_to_device")
-    # Only the device indices are cast to int; other columns pass through.
+    # Only the device ids are cast to int; other columns pass through.
     self.assertEqual(
-        norm, {**raw, "src_device_index": 0, "dst_device_index": 1}
+        norm, {**raw, "src_device_id": 0, "dst_device_id": 1}
     )
+
+  def test_normalize_row_device_to_device_non_finite_id_kept(self):
+    """A non-finite D2D device id is left as-is instead of raising."""
+    raw = {"src_device_id": "inf", "dst_device_id": "1"}
+    norm = metrics_aggregator.normalize_row(raw, category="device_to_device")
+    self.assertEqual(norm, {"src_device_id": "inf", "dst_device_id": 1})
 
   def test_aggregate_requires_gcs_bucket(self):
     with self.assertRaises(ValueError):

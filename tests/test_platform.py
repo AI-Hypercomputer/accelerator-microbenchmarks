@@ -1,5 +1,6 @@
 """Unit tests for core/platform.py."""
 
+import types
 from unittest import mock
 
 from absl.testing import absltest
@@ -409,6 +410,49 @@ class PlatformTest(absltest.TestCase):
         platform._get_topology([dev_2d, dev_3d], topology_dimension=3),
         "unknown",
     )
+
+
+class DeviceIdentityTest(absltest.TestCase):
+
+  def test_tpu_device(self):
+    """TPU devices report their chip coords and core."""
+    tpu_dev = types.SimpleNamespace(
+        process_index=1, id=5, coords=(0, 1, 0), core_on_chip=1
+    )
+    ident = platform.DeviceIdentity.from_device(tpu_dev)
+    self.assertEqual(
+        ident,
+        platform.DeviceIdentity(
+            device_id=5, process_index=1, coords=(0, 1, 0), core_on_chip=1
+        ),
+    )
+    self.assertEqual(
+        ident.to_dict(),
+        {
+            "process_index": 1,
+            "device_id": 5,
+            "coords": [0, 1, 0],
+            "core_on_chip": 1,
+        },
+    )
+    self.assertEqual(
+        str(ident), "Device 5 (Host 1, coords (0, 1, 0), core 1)"
+    )
+
+  def test_device_without_tpu_fields(self):
+    """CPU/GPU devices have no coords or core_on_chip, which become None."""
+    cpu_dev = types.SimpleNamespace(process_index=0, id=2)
+    ident = platform.DeviceIdentity.from_device(cpu_dev)
+    self.assertEqual(
+        ident.to_dict(),
+        {
+            "process_index": 0,
+            "device_id": 2,
+            "coords": None,
+            "core_on_chip": None,
+        },
+    )
+    self.assertEqual(str(ident), "Device 2 (Host 0, coords None, core None)")
 
 
 class BoundingBoxDimsTest(absltest.TestCase):

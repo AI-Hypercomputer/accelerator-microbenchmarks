@@ -293,27 +293,6 @@ class ChecksumWordsTest(parameterized.TestCase):
           jnp.dtype(expected),
       )
 
-  def test_get_device_identity(self):
-    """Verifies get_device_identity on TPU and CPU devices."""
-    # 1. Simulated TPU device with coords and core_on_chip
-    tpu_dev = types.SimpleNamespace(
-        process_index=1, id=5, coords=(0, 1, 0), core_on_chip=1
-    )
-    self.assertEqual(
-        checksum.get_device_identity(tpu_dev),
-        {
-            "process_index": 1,
-            "device_id": 5,
-            "coords": [0, 1, 0],
-            "core_on_chip": 1,
-        },
-    )
-
-    # 2. CPU device lacking coords and core_on_chip -> None
-    cpu_id = checksum.get_device_identity(jax.devices()[0])
-    self.assertIsNone(cpu_id["coords"])
-    self.assertIsNone(cpu_id["core_on_chip"])
-
 
 class MakeChecksumFnTest(absltest.TestCase):
   """Tests for `make_checksum_fn` on simulated CPU devices."""
