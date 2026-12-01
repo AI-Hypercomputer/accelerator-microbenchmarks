@@ -194,7 +194,7 @@ class MetricsAggregatorTest(parameterized.TestCase):
       (
           "host_device",
           "host_device",
-          {"benchmark": "HostToDeviceBenchmark", "data_size_mib": "4096"},
+          {"benchmark": "HostToDeviceBenchmark", "data_size": "4GiB"},
       ),
       (
           "hbm",
@@ -281,7 +281,8 @@ class MetricsAggregatorTest(parameterized.TestCase):
         "xprof_bandwidth_per_chip_gb_s": "30.0",
         "xprof_bandwidth_per_device_gb_s": "15.0",
         "xprof_p50_ms": "0.9",
-        "data_size_mib": "64",
+        "data_size_bytes": "67108864",
+        "data_size": "64MiB",
         "local_index": "0",
         "scope": "host",
         "dtype": "bfloat16",
@@ -294,7 +295,8 @@ class MetricsAggregatorTest(parameterized.TestCase):
             "dtype",
             "scope",
             "local_index",
-            "data_size_mib",
+            "data_size",
+            "data_size_bytes",
             "xprof_p50_ms",
             "xprof_bandwidth_per_device_gb_s",
             "xprof_bandwidth_per_chip_gb_s",

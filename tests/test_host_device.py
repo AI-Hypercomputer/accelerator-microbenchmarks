@@ -6,6 +6,7 @@ import dataclasses
 import itertools
 import json
 import os
+import re
 import tempfile
 from unittest import mock
 
@@ -18,6 +19,7 @@ from accelerator_microbenchmarks.core import platform
 from accelerator_microbenchmarks.core import registry
 from accelerator_microbenchmarks.core import report
 from accelerator_microbenchmarks.core import system
+from accelerator_microbenchmarks.core import units
 from accelerator_microbenchmarks.tests import test_report_utils
 import jax
 import jax.numpy as jnp
@@ -37,11 +39,12 @@ _H2D = host_device.HostToDeviceBenchmark
 _D2H = host_device.DeviceToHostBenchmark
 
 # 4 MiB of bfloat16 is 2Mi elements, i.e. 16384 rows of 128 columns per device.
-_DATA_SIZE_MIB = 4
-_DATA_SIZE_BYTES = _DATA_SIZE_MIB * 1024 * 1024
+_DATA_SIZE = "4MiB"
+_DATA_SIZE_BYTES = 4 * 1024 * 1024
 _ROWS_PER_DEVICE = 16384
 
 _BENCHMARK_CLASSES = (("h2d", _H2D), ("d2h", _D2H))
+_BACKENDS = tuple((b.value, b.value) for b in host_device.TransferBackend)
 
 # Covers every backend x scope pair across both directions.
 _LAYOUT_CASES = (
@@ -160,7 +163,7 @@ class _HostDeviceTestBase(parameterized.TestCase):
   ):
     """Instantiates `bm_cls` with CPU test fixtures and registers teardown."""
     self._devices_per_chip = hardware_spec.devices_per_chip
-    config_params = {"data_size_mib": _DATA_SIZE_MIB}
+    config_params = {"data_size": _DATA_SIZE}
     config_params.update(kwargs)
     config = host_device.HostDeviceParams(**config_params)
     bm = bm_cls(
@@ -183,6 +186,27 @@ class _HostDeviceTestBase(parameterized.TestCase):
     self.assertEqual(arr.devices(), set(_expected_devices(scope)))
     self.assertLen(arr.addressable_shards, _expected_num_devices(scope))
 
+  @contextlib.contextmanager
+  def _record_results(self, name: str):
+    """Yields the values that `jax.<name>` returns inside the block."""
+    original = getattr(jax, name)
+    results = []
+
+    def _recording(*args, **kwargs):
+      results.append(original(*args, **kwargs))
+      return results[-1]
+
+    with mock.patch.object(jax, name, side_effect=_recording):
+      yield results
+
+  def _patch_on_device_size(self, on_device_size_in_bytes):
+    """Patches the on-device size of device buffers; CPU devices never pad."""
+    # Not jax.device_put(): tests record its calls to count probe buffers.
+    array_cls = type(jnp.zeros(1))
+    return mock.patch.object(
+        array_cls, "on_device_size_in_bytes", new=on_device_size_in_bytes
+    )
+
 
 class HostDeviceParamsValidationTest(parameterized.TestCase):
   """Verifies the bounds and enums declared on HostDeviceParams fields."""
@@ -191,11 +215,15 @@ class HostDeviceParamsValidationTest(parameterized.TestCase):
     self.assertTrue(
         issubclass(host_device.HostDeviceParams, base.ScopeParamsMixin)
     )
+    self.assertTrue(
+        issubclass(host_device.HostDeviceParams, base.DataSizeParamsMixin)
+    )
     params = host_device.HostDeviceParams()
     self.assertEqual(params.transfer_backend, _TPU_SYNC)
     self.assertEqual(params.scope, constants.Scope.HOST)
     self.assertEqual(params.local_index, 0)
-    self.assertEqual(params.data_size_mib, 64)
+    self.assertIsInstance(params.data_size, units.ByteSize)
+    self.assertEqual(params.data_size, "64MiB")
     self.assertEqual(params.data_size_bytes, 64 * 1024 * 1024)
 
   def test_local_index_validation(self):
@@ -249,31 +277,49 @@ class HostDeviceParamsValidationTest(parameterized.TestCase):
       host_device.HostDeviceParams(scope=value)
 
   @parameterized.named_parameters(
-      ("data_size_zero", "data_size_mib", 0, "data_size_mib must be >= 1"),
-      (
-          "data_size_negative",
-          "data_size_mib",
-          -2,
-          "data_size_mib must be >= 1",
-      ),
+      # The smallest payload is one row of 128 elements.
+      ("one_row_int8", "128B", "int8", 128),
+      ("one_row_bfloat16", "256B", "bfloat16", 256),
+      ("one_row_float32", "512B", "float32", 512),
+      ("one_row_complex64", "1KiB", "complex64", 1024),
+      ("kib", "4KiB", "float32", 4096),
+      ("label_kept_as_written", "1024KiB", "bfloat16", 1 << 20),
   )
-  def test_out_of_bounds_param_raises_error(self, name, value, regex):
-    """Values below a field's declared minimum are rejected."""
-    with self.assertRaisesRegex(ValueError, regex):
-      host_device.HostDeviceParams(**{name: value})
+  def test_valid_data_size(self, data_size, dtype, expected_bytes):
+    """Whole 128-element rows are accepted; the label is kept as written."""
+    params = host_device.HostDeviceParams(data_size=data_size, dtype=dtype)
+    self.assertEqual(params.data_size, data_size)
+    self.assertEqual(params.data_size_bytes, expected_bytes)
+
+  @parameterized.parameters(
+      (64, "string with a unit"),
+      ("64", "has no unit"),
+      ("4K", "Did you mean '4KiB'"),
+      ("1.5KiB", "whole number"),
+  )
+  def test_invalid_data_size_raises_error(self, data_size, message):
+    """Invalid data_size values fail with the ByteSize hint."""
+    with self.assertRaisesRegex(ValueError, f"^data_size: .*{message}"):
+      host_device.HostDeviceParams(data_size=data_size)
 
   @parameterized.named_parameters(
-      ("none", "data_size_mib", 1, None),
-      ("bool", "data_size_mib", 1, True),
-      ("float", "data_size_mib", 1, 4.0),
-      ("str", "data_size_mib", 1, "4"),
+      ("zero", "0B", "int8", 128, 1),
+      ("one_element", "4B", "float32", 512, 4),
+      ("sub_row", "128B", "bfloat16", 256, 2),
+      ("partial_row_bfloat16", "300B", "bfloat16", 256, 2),
+      ("partial_row_float32", "1000B", "float32", 512, 4),
   )
-  def test_non_int_param_raises_error(self, name, minimum, value):
-    """Non-integer values (including bools) are rejected."""
+  def test_data_size_not_whole_rows_raises_error(
+      self, data_size, dtype, row_bytes, itemsize
+  ):
+    """Sizes that are not a positive multiple of one row are rejected."""
     with self.assertRaisesRegex(
-        ValueError, rf"{name} must be an integer >= {minimum}"
+        ValueError,
+        rf"^data_size={data_size} \(\d+ bytes\) must be a positive multiple of"
+        rf" {row_bytes} bytes per device \(whole rows of 128 {dtype} elements,"
+        rf" {itemsize} bytes each\)\.$",
     ):
-      host_device.HostDeviceParams(**{name: value})
+      host_device.HostDeviceParams(data_size=data_size, dtype=dtype)
 
   @parameterized.parameters("int4", "float4_e2m1fn")
   def test_sub_byte_dtype_raises_error(self, dtype):
@@ -282,11 +328,6 @@ class HostDeviceParamsValidationTest(parameterized.TestCase):
         ValueError, f"^dtype: Unsupported sub-byte dtype '{dtype}'"
     ):
       host_device.HostDeviceParams(dtype=dtype)
-
-  def test_numpy_int_params_normalized_to_int(self):
-    params = host_device.HostDeviceParams(data_size_mib=np.int64(8))
-    self.assertIs(type(params.data_size_mib), int)
-    self.assertEqual(params.data_size_mib, 8)
 
 
 class HostDeviceCommonTest(_HostDeviceTestBase):
@@ -415,6 +456,7 @@ class HostDeviceCommonTest(_HostDeviceTestBase):
         metrics[f"wall_clock_bandwidth_per_{scope}_gb_s"], wc_per_dev * n
     )
     self.assertEqual(metrics["num_devices"], n)
+    self.assertEqual(metrics["data_size_bytes"], _DATA_SIZE_BYTES)
 
     xprof = bm.calculate_throughput_metrics(1.0, constants.TimingDomain.XPROF)
     xp_per_dev = _DATA_SIZE_BYTES / 1e6
@@ -479,21 +521,21 @@ class HostDeviceCommonTest(_HostDeviceTestBase):
       )
 
   @parameterized.named_parameters(
-      ("jax_host", "jax", "host", 0, "jax_scope_host_idx_0_size_4mib"),
-      ("jax_chip", "jax", "chip", 1, "jax_scope_chip_idx_1_size_4mib"),
+      ("jax_host", "jax", "host", 0, "jax_scope_host_idx_0_size_4MiB"),
+      ("jax_chip", "jax", "chip", 1, "jax_scope_chip_idx_1_size_4MiB"),
       (
           "tpu_sync_host",
           "tpu_sync",
           "host",
           0,
-          "tpu_sync_scope_host_idx_0_size_4mib",
+          "tpu_sync_scope_host_idx_0_size_4MiB",
       ),
       (
           "tpu_sync_device",
           "tpu_sync",
           "device",
           3,
-          "tpu_sync_scope_device_idx_3_size_4mib",
+          "tpu_sync_scope_device_idx_3_size_4MiB",
       ),
   )
   def test_get_run_identifier(self, backend, scope, local_index, expected):
@@ -610,6 +652,7 @@ class HostDeviceCommonTest(_HostDeviceTestBase):
     name = bm_cls.__name__
     metrics = {
         "num_devices": num_devices,
+        "data_size_bytes": 256 << 20,
         "wall_clock_p50_ms": 14.0274,
         "wall_clock_bandwidth_per_device_gb_s": 18.25,
         "wall_clock_bandwidth_per_chip_gb_s": (
@@ -633,7 +676,7 @@ class HostDeviceCommonTest(_HostDeviceTestBase):
             end_time="2026-08-18T10:01:00",
             params={
                 "dtype": "float32",
-                "data_size_mib": 256,
+                "data_size": units.ByteSize("256MiB"),
                 "transfer_backend": backend,
                 "scope": scope,
                 "local_index": 0,
@@ -662,7 +705,8 @@ class HostDeviceCommonTest(_HostDeviceTestBase):
         "float32",
         backend,
         scope,
-        "256",
+        "256MiB",
+        "268435456",
         "18.25",
         "18.50",
         f"{18.25 * num_devices:.2f}",
@@ -691,7 +735,7 @@ class HostDeviceCommonTest(_HostDeviceTestBase):
                 "transfer_backend": str(bm.config.transfer_backend),
                 "scope": str(bm.config.scope),
                 "local_index": bm.config.local_index,
-                "data_size_mib": bm.config.data_size_mib,
+                "data_size": bm.config.data_size,
             },
             platform_info=test_report_utils.DEFAULT_TEST_PLATFORM_INFO,
             hardware_spec=test_report_utils.DEFAULT_TEST_HARDWARE_SPEC,
@@ -707,6 +751,8 @@ class HostDeviceCommonTest(_HostDeviceTestBase):
       self.assertIn(col_name, table)
     self.assertNotIn("None", table)
     self.assertNotIn(" - ", table)
+    self.assertIn(_DATA_SIZE, table)
+    self.assertIn(str(_DATA_SIZE_BYTES), table)
 
     with tempfile.TemporaryDirectory() as tmpdir:
       report.save_output([res], tmpdir)
@@ -718,6 +764,10 @@ class HostDeviceCommonTest(_HostDeviceTestBase):
         rows = list(csv.DictReader(f))
       self.assertNotIn("None", csv_text)
       self.assertLen(rows, 1)
+      # The size is the label as written plus the exact per-device bytes.
+      self.assertEqual(rows[0]["data_size"], _DATA_SIZE)
+      self.assertEqual(rows[0]["data_size_bytes"], str(_DATA_SIZE_BYTES))
+      self.assertNotIn("data_size_mib", rows[0])
       wc_host = float(rows[0]["wall_clock_bandwidth_per_host_gb_s"])
       xp_host = float(rows[0]["xprof_bandwidth_per_host_gb_s"])
       self.assertAlmostEqual(
@@ -742,7 +792,9 @@ class HostDeviceCommonTest(_HostDeviceTestBase):
       self.assertNotIn("None", json_text)
       self.assertNotIn("NaN", json_text)
       parsed = json.loads(json_text)
+      self.assertEqual(parsed[0]["metadata"]["params"]["data_size"], _DATA_SIZE)
       json_metrics = parsed[0]["metrics"]
+      self.assertEqual(json_metrics["data_size_bytes"], _DATA_SIZE_BYTES)
       self.assertAlmostEqual(
           json_metrics["wall_clock_bandwidth_per_device_gb_s"],
           json_metrics["wall_clock_bandwidth_per_host_gb_s"] / _NUM_DEVICES,
@@ -950,6 +1002,57 @@ class HostDeviceCommonTest(_HostDeviceTestBase):
     mock_device_get.assert_not_called()
     self.assertIs(out, bm.device_array if returns_buffer else None)
 
+  # --- Exact on-device size -----------------------------------------------
+
+  @parameterized.named_parameters(*_cross(_BENCHMARK_CLASSES, _BACKENDS))
+  def test_setup_rejects_padded_device_buffer(self, bm_cls, backend):
+    """setup() probes one device buffer, rejects padding, and releases it."""
+    first_device = jax.local_devices()[0]
+    expected_shape = "(1, 1, 128)" if backend == "tpu_sync" else "(1, 128)"
+    bm = self._make_benchmark(
+        bm_cls, data_size="256B", transfer_backend=backend
+    )
+    with (
+        self._record_results("device_put") as probes,
+        self._patch_on_device_size(lambda arr: 512),
+    ):
+      with self.assertRaisesRegex(
+          ValueError,
+          r"^data_size=256B \(256 bytes\) cannot be transferred exactly with"
+          rf" transfer_backend='{backend}': the {re.escape(expected_shape)}"
+          r" bfloat16 buffer occupies 512 bytes on device"
+          rf" {re.escape(str(first_device))}\. Use a data_size that the device"
+          r" stores without padding\.$",
+      ):
+        bm.setup()
+    self.mock_kv_cls.assert_not_called()
+    self.assertIsNone(bm.device_array)
+    self.assertLen(probes, 1)
+    self.assertTrue(probes[0].is_deleted())
+
+  @parameterized.named_parameters(*_cross(_BENCHMARK_CLASSES, _BACKENDS))
+  def test_run_rejects_padded_device_buffer_before_any_transfer(
+      self, bm_cls, backend
+  ):
+    """run() fails before warmup, so no mismatched transfer is ever timed."""
+    bm = self._make_benchmark(
+        bm_cls,
+        data_size="256B",
+        transfer_backend=backend,
+        num_runs=2,
+        warmup_tries=1,
+    )
+    with (
+        self._patch_on_device_size(lambda arr: 512),
+        mock.patch.object(bm, "run_op", wraps=bm.run_op) as mock_run_op,
+    ):
+      with self.assertRaisesRegex(ValueError, "cannot be transferred exactly"):
+        bm.run()
+    mock_run_op.assert_not_called()
+    self.mock_kv_cls.assert_not_called()
+    self.assertIsNone(bm.kv_manager)
+    self.assertIsNone(bm.device_array)
+
   # --- teardown -----------------------------------------------------------
 
   @parameterized.named_parameters(*_BENCHMARK_CLASSES)
@@ -1081,6 +1184,31 @@ class HostDeviceCommonTest(_HostDeviceTestBase):
         self.assertEqual(call, mock.call([0], [0], [1]))
     else:
       self.mock_kv_cls.assert_not_called()
+
+  @parameterized.named_parameters(*_cross(_BENCHMARK_CLASSES, _BACKENDS))
+  def test_run_e2e_small_data_size(self, bm_cls, backend):
+    """run() reports a KiB payload by its label, exact bytes and bandwidth."""
+    bm = self._make_benchmark(
+        bm_cls,
+        data_size="4KiB",
+        dtype="float32",
+        transfer_backend=backend,
+        scope="chip",
+        num_runs=3,
+        warmup_tries=2,
+    )
+    result = bm.run()
+    self.assertEqual(result.metadata.params["data_size"], "4KiB")
+    metrics = result.metrics
+    self.assertEqual(metrics["data_size_bytes"], 4096)
+    self.assertEqual(metrics["num_devices"], 2)
+    # Both devices of the chip move data_size_bytes each.
+    expected_bw = 2 * 4096 / (metrics["wall_clock_p50_ms"] / 1e3 * 1e9)
+    self.assertAlmostEqual(
+        metrics["wall_clock_bandwidth_per_chip_gb_s"],
+        expected_bw,
+        delta=expected_bw * 1e-9,
+    )
 
 
 class DeviceToHostBenchmarkTest(_HostDeviceTestBase):

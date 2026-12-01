@@ -188,10 +188,10 @@ tpums benchmark run gemm --xprof_timing --m 4096 --k 4096 --n 4096 --in_dtype bf
 
 # 3. Host-to-Device (PCIe) Transfer Latency & Bandwidth on device 0 via tpu-sync
 #    (--transfer_backend jax|tpu_sync; --scope device|chip|host)
-tpums benchmark run host_to_device --xprof_timing --data_size_mib 256 --dtype bfloat16 --transfer_backend tpu_sync --scope device --local_index 0
+tpums benchmark run host_to_device --xprof_timing --data_size 256MiB --dtype bfloat16 --transfer_backend tpu_sync --scope device --local_index 0
 
 # 4. Device-to-Host (PCIe) Transfer Latency & Bandwidth on all local devices
-tpums benchmark run device_to_host --xprof_timing --data_size_mib 256 --dtype bfloat16 --transfer_backend tpu_sync --scope host
+tpums benchmark run device_to_host --xprof_timing --data_size 256MiB --dtype bfloat16 --transfer_backend tpu_sync --scope host
 
 # 5. Device-to-device (D2D) transfer across all pairs
 tpums benchmark run device_to_device --xprof_timing --data_size 1GiB --direction uni --dtype bfloat16

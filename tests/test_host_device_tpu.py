@@ -25,10 +25,10 @@ class DeviceToHostBenchmarkTest(parameterized.TestCase):
     self.mock_mesh = jax.sharding.Mesh(
         np.array(jax.devices()), axis_names=("device",)
     )
-    # Use small runs for testing to limit memory. data_size_mib is per device,
+    # Use small runs for testing to limit memory. data_size is per device,
     # so pin a single device to keep the expected shapes below.
     self.params = {
-        "data_size_mib": 4,
+        "data_size": "4MiB",
         "num_runs": 2,
         "warmup_tries": 1,
         "transfer_backend": "jax",
@@ -134,10 +134,10 @@ class DeviceToHostBenchmarkTest(parameterized.TestCase):
   # 32768 is not included as it will run into timeout errors.
   # Forge tests have limited time for each test.
   @parameterized.named_parameters([
-      {"testcase_name": "8GB", "size_mib": 8192},
-      {"testcase_name": "16GB", "size_mib": 16384},
+      {"testcase_name": "8GB", "data_size": "8GiB"},
+      {"testcase_name": "16GB", "data_size": "16GiB"},
   ])
-  def test_large_data_sizes(self, size_mib):
+  def test_large_data_sizes(self, data_size):
     """Verify setup, generate_inputs, and run_op with large sizes (8GB, 16GB)."""
     devices = jax.devices()
     if devices[0].device_kind != "TPU7x" or jax.devices()[0].platform != "tpu":
@@ -145,7 +145,7 @@ class DeviceToHostBenchmarkTest(parameterized.TestCase):
       self.skipTest("This test is a corner case for TPU v7x.")
 
     params = {
-        "data_size_mib": size_mib,
+        "data_size": data_size,
         "num_runs": 20,
         "warmup_tries": 2,
         "transfer_backend": "jax",
@@ -165,7 +165,7 @@ class DeviceToHostBenchmarkTest(parameterized.TestCase):
 
     dtype = dtypes.parse_dtype(config.dtype)
     itemsize = jnp.dtype(dtype).itemsize
-    num_elements = (1024 * 1024 * size_mib) // itemsize
+    num_elements = config.data_size_bytes // itemsize
     expected_shape = (num_elements // 128, 128)
 
     out = self.bm.run_op(*inputs)
@@ -204,7 +204,7 @@ class HostToDeviceBenchmarkTest(parameterized.TestCase):
       self.skipTest("This test requires TPU v7x hardware.")
 
     params = {
-        "data_size_mib": 8192,
+        "data_size": "8GiB",
         "num_runs": 10,
         "warmup_tries": 2,
         "dtype": "float32",
@@ -267,6 +267,33 @@ _TRANSFER_CASES = tuple(
 
 _TPU_SYNC_CASES = tuple(
     case for case in _TRANSFER_CASES if case["transfer_backend"] == "tpu_sync"
+)
+
+_HOST_SCOPE_CASES = tuple(
+    case for case in _TRANSFER_CASES if case["scope"] == "host"
+)
+
+# (data_size, dtype, must_be_exact). A TPU may pad a small device buffer
+# depending on its dtype, shape and generation. 4KiB must always be stored
+# without padding; the other sizes may be padded, and then must be rejected.
+_SMALL_SIZE_CASES = tuple(
+    {
+        **case,
+        "testcase_name": f"{case['testcase_name']}_{data_size}_{dtype}",
+        "data_size": data_size,
+        "dtype": dtype,
+        "must_be_exact": must_be_exact,
+    }
+    for case, (data_size, dtype, must_be_exact) in itertools.product(
+        _HOST_SCOPE_CASES,
+        (
+            ("4KiB", "int8", True),
+            ("4KiB", "bfloat16", True),
+            ("4KiB", "float32", True),
+            ("256B", "bfloat16", False),
+            ("1536B", "float32", False),
+        ),
+    )
 )
 
 
@@ -352,7 +379,7 @@ class TransferBackendTpuTest(parameterized.TestCase):
     """setup() builds a real KVCacheManager over (1, rows, 128) shards."""
     bm = self._make_benchmark(
         bm_cls,
-        data_size_mib=64,
+        data_size="64MiB",
         transfer_backend=transfer_backend,
         scope=scope,
     )
@@ -378,7 +405,7 @@ class TransferBackendTpuTest(parameterized.TestCase):
     """Repeated transfers reuse the registered buffer without deleting it."""
     bm = self._make_benchmark(
         bm_cls,
-        data_size_mib=64,
+        data_size="64MiB",
         transfer_backend=transfer_backend,
         scope=scope,
     )
@@ -390,12 +417,79 @@ class TransferBackendTpuTest(parameterized.TestCase):
     self.assertIs(inputs[0], bm.device_array)
     self.assertFalse(bm.device_array.is_deleted())
 
+  def _device_buffer(self, bm) -> jax.Array:
+    """Returns the device buffer that `bm` transfers, after `bm.setup()`."""
+    if bm.use_tpu_sync:
+      return bm.device_array
+    (inp,) = bm.generate_inputs()
+    # jax D2H transfers from a device array; jax H2D transfers into one.
+    buffer = inp if isinstance(inp, jax.Array) else bm.run_op(inp)
+    self.addCleanup(buffer.delete)
+    return buffer
+
+  @parameterized.named_parameters(*_SMALL_SIZE_CASES)
+  def test_small_data_size_is_exact_or_rejected(
+      self, bm_cls, transfer_backend, scope, data_size, dtype, must_be_exact
+  ):
+    """A small size is never transferred with a padded device buffer."""
+    bm = self._make_benchmark(
+        bm_cls,
+        data_size=data_size,
+        dtype=dtype,
+        transfer_backend=transfer_backend,
+        scope=scope,
+    )
+    num_bytes = bm.config.data_size_bytes
+    try:
+      bm.setup()
+      device_buffer = self._device_buffer(bm)
+    except ValueError as e:
+      print(f"{bm.get_run_identifier()} {dtype} rejected: {e}")
+      if must_be_exact:
+        self.fail(f"{data_size} {dtype} must be stored without padding: {e}")
+      self.assertRegex(
+          str(e),
+          rf"^data_size={data_size} \({num_bytes} bytes\) cannot be"
+          rf" transferred exactly with transfer_backend='{transfer_backend}'",
+      )
+      self.assertIsNone(bm.kv_manager)
+      self.assertIsNone(bm.device_array)
+      return
+    print(f"{bm.get_run_identifier()} {dtype} is stored without padding.")
+    self.assertLen(
+        device_buffer.addressable_shards, len(self._expected_devices(scope))
+    )
+    for shard in device_buffer.addressable_shards:
+      self.assertEqual(shard.data.nbytes, num_bytes)
+      self.assertEqual(shard.data.on_device_size_in_bytes(), num_bytes)
+
+  @parameterized.named_parameters(*_HOST_SCOPE_CASES)
+  def test_run_kib_data_size(self, bm_cls, transfer_backend, scope):
+    """run() transfers a KiB payload and reports its exact size."""
+    bm = self._make_benchmark(
+        bm_cls,
+        data_size="4KiB",
+        num_runs=5,
+        warmup_tries=2,
+        transfer_backend=transfer_backend,
+        scope=scope,
+    )
+    result = bm.run()
+    print(f"{bm.get_run_identifier()}: {result.metrics}")
+    self.assertEqual(result.metadata.params["data_size"], "4KiB")
+    self.assertEqual(result.metrics["data_size_bytes"], 4096)
+    self.assertGreater(
+        result.metrics[f"wall_clock_bandwidth_per_{scope}_gb_s"], 0.0
+    )
+    self.assertIsNone(bm.kv_manager)
+    self.assertIsNone(bm.device_array)
+
   @parameterized.named_parameters(*_TRANSFER_CASES)
   def test_run_wall_clock(self, bm_cls, transfer_backend, scope):
     """run() reports sane active-scope bandwidth and releases resources."""
     bm = self._make_benchmark(
         bm_cls,
-        data_size_mib=256,
+        data_size="256MiB",
         num_runs=5,
         warmup_tries=2,
         transfer_backend=transfer_backend,
@@ -429,7 +523,7 @@ class TransferBackendTpuTest(parameterized.TestCase):
     bm = self._make_benchmark(
         bm_cls,
         xprof_timing=True,
-        data_size_mib=1024,
+        data_size="1GiB",
         num_runs=10,
         warmup_tries=2,
         transfer_backend=transfer_backend,
@@ -458,7 +552,7 @@ class TransferBackendTpuTest(parameterized.TestCase):
     for _ in range(3):
       bm = self._make_benchmark(
           bm_cls,
-          data_size_mib=1024,
+          data_size="1GiB",
           num_runs=2,
           warmup_tries=1,
           transfer_backend="tpu_sync",
@@ -486,7 +580,7 @@ class TransferBackendTpuTest(parameterized.TestCase):
     local_index = min(3 if scope == "chip" else 7, num_units - 1)
     bm = self._make_benchmark(
         bm_cls,
-        data_size_mib=64,
+        data_size="64MiB",
         num_runs=3,
         warmup_tries=1,
         transfer_backend="tpu_sync",

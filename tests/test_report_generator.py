@@ -458,7 +458,8 @@ class ReportGeneratorTest(parameterized.TestCase):
     categorized = {
         "host_device": [
             {
-                "data_size_mib": "4096.0",
+                "data_size": "4GiB",
+                "data_size_bytes": "4294967296",
                 "dtype": "float32",
                 "num_runs": "10",
                 "transfer_backend": "jax",
@@ -468,7 +469,8 @@ class ReportGeneratorTest(parameterized.TestCase):
                 "time_ms_p90": "146.0",
             },
             {
-                "data_size_mib": "4096.0",
+                "data_size": "4GiB",
+                "data_size_bytes": "4294967296",
                 "dtype": "float32",
                 "num_runs": "10",
                 "transfer_backend": "tpu_sync",
@@ -485,11 +487,12 @@ class ReportGeneratorTest(parameterized.TestCase):
     )
     self.assertIn("Host-to-Device (H2D / D2H)", report_md)
     self.assertIn(
-        "| dtype | data_size_mib | transfer_backend | num_runs |"
+        "| dtype | data_size | data_size_bytes | transfer_backend | num_runs |"
         " bandwidth_per_device_gb_s |",
         report_md,
     )
-    self.assertIn("4096.0", report_md)
+    self.assertIn("4GiB", report_md)
+    self.assertIn("4294967296", report_md)
     self.assertIn("tpu_sync", report_md)
     self.assertIn("28.5", report_md)
     self.assertIn("32.1", report_md)
@@ -500,10 +503,12 @@ class ReportGeneratorTest(parameterized.TestCase):
     )
     self.assertIn("Host-to-Device (H2D / D2H)", report_html)
     self.assertIn("<th>dtype</th>", report_html)
-    self.assertIn("<th>data_size_mib</th>", report_html)
+    self.assertIn("<th>data_size</th>", report_html)
+    self.assertIn("<th>data_size_bytes</th>", report_html)
     self.assertIn("<th>transfer_backend</th>", report_html)
     self.assertIn("<td>float32</td>", report_html)
-    self.assertIn("<td>4096.0</td>", report_html)
+    self.assertIn("<td>4GiB</td>", report_html)
+    self.assertIn("<td>4294967296</td>", report_html)
     self.assertIn("<td>tpu_sync</td>", report_html)
     self.assertIn("bandwidth_per_device_gb_s", report_html)
     self.assertIn("28.5", report_html)

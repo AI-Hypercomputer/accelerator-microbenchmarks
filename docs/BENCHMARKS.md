@@ -405,7 +405,7 @@ Per-channel quantized matrix multiplication replicated on each device:
     - **`tpu_sync`**: [`tpu-sync-jax`](https://pypi.org/project/tpu-sync-jax/)
         `KVCacheManager` DMA between pinned host staging buffers and HBM, shaped
         `(1, num_devices * rows_per_device, 128)` so one `h2d`/`d2h` call moves
-        one `(1, rows_per_device, 128)` block (`data_size_mib`) per device.
+        one `(1, rows_per_device, 128)` block (`data_size`) per device.
         Setup allocation is untimed, approximating the PCIe ceiling.
 - **Timing**: Both directions record the `MARKER` annotation on the `/host:CPU`
     XProf plane, spanning dispatch through DMA completion.
@@ -414,7 +414,7 @@ Per-channel quantized matrix multiplication replicated on each device:
 
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `data_size_mib` | `int` | `64` | Payload size transferred per device per iteration in Mebibytes (`1 MiB = 1024 * 1024` bytes). |
+| `data_size` | `str` | `"64MiB"` | Payload size transferred per device per iteration: a whole number with an IEC unit (`B`, `KiB`, `MiB`, `GiB`, `TiB`; `1 KiB = 1024 B`), e.g. `"4KiB"`, `"64MiB"`, `"4GiB"`. Kept as written. Must be a positive multiple of `128 × itemsize` bytes (one 128-element row) and match the unpadded on-device buffer size; padded sizes fail at setup (`4KiB` and larger powers of two are exact on `v6e`/`tpu7x` for 1-, 2-, and 4-byte dtypes; exactness can vary by backend/layout). Bare numbers and ambiguous units (`4K`, `4KB`) are rejected. To sweep sizes, list them (e.g. `['4KiB', '64MiB', '4GiB']`). |
 | `dtype` | `str` | `"bfloat16"` | Tensor element data type (e.g., `bfloat16`, `float32`, `int8`). |
 | `transfer_backend` | `str` | `"tpu_sync"` | Transfer implementation: `"tpu_sync"` (default, used by canonical configs) or `"jax"`. |
 | `scope` | `str` | `"host"` | Hardware measurement scope: `"device"` (1 local device), `"chip"` (1 physical chip = `devices_per_chip` local devices), or `"host"` (all local devices concurrently, default). |
@@ -424,7 +424,7 @@ Per-channel quantized matrix multiplication replicated on each device:
 
 - **PCIe Transfer Bandwidth**:
     `{wall_clock|xprof}_bandwidth_per_{device|chip|host}_gb_s`
-    (`num_devices × per_device_bytes / latency_s`, `GB/s`;
+    (`num_devices × data_size_bytes / latency_s`, `GB/s`;
     measured/derived/`None` scope columns follow
     [§1.2](#per-device-vs-per-chip-scaling) since shared chip PCIe links cannot
     be extrapolated upward).
@@ -437,8 +437,14 @@ Per-channel quantized matrix multiplication replicated on each device:
     (`tpu_sync` approaches the practical PCIe ceiling after encoding/TLP
     overhead; lower `jax` values reflect host staging; host
     root-complex/NUMA/DRAM limits are not modeled).
-- **Benchmark Attributes**: `data_size_mib`, `transfer_backend`, `scope`,
-    `local_index`, and `num_devices`.
+- **Benchmark Attributes**: `data_size` (per-device label as written, e.g.,
+    `4KiB`), `data_size_bytes` (for sorting or grouping), `transfer_backend`,
+    `scope`, `local_index`, and `num_devices`.
+
+> [!NOTE]
+> At small sizes (KiB range), the measured time is dominated by fixed
+> per-transfer overhead, so `*_bandwidth_per_{device|chip|host}_gb_s` reflects
+> that overhead rather than PCIe link bandwidth.
 
 ---
 

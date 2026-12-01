@@ -275,10 +275,11 @@ class ReportTest(absltest.TestCase):
             "dtype": "bfloat16",
             "transfer_backend": "tpu_sync",
             "scope": "host",
-            "data_size_mib": 256,
+            "data_size": "256MiB",
         },
         metrics={
             "num_devices": 8,
+            "data_size_bytes": 268435456,
             "wall_clock_p50_ms": 14.0274,
             "wall_clock_bandwidth_per_device_gb_s": 19.15,
             "wall_clock_bandwidth_per_chip_gb_s": 38.30,
@@ -295,10 +296,11 @@ class ReportTest(absltest.TestCase):
             "dtype": "bfloat16",
             "transfer_backend": "tpu_sync",
             "scope": "chip",
-            "data_size_mib": 256,
+            "data_size": "256MiB",
         },
         metrics={
             "num_devices": 2,
+            "data_size_bytes": 268435456,
             "wall_clock_p50_ms": 9.4600,
             "wall_clock_bandwidth_per_device_gb_s": 28.35,
             "wall_clock_bandwidth_per_chip_gb_s": 56.70,
@@ -316,7 +318,8 @@ class ReportTest(absltest.TestCase):
           ("transfer_backend", report.format_str),
           ("scope", report.format_str),
           ("num_devices", report.format_str),
-          ("data_size_mib", report.format_str),
+          ("data_size", report.format_str),
+          ("data_size_bytes", report.format_str),
           ("wall_clock_p50_ms", report.format_4f),
           ("wall_clock_bandwidth_per_device_gb_s", report.format_2f),
           ("wall_clock_bandwidth_per_chip_gb_s", report.format_2f),
@@ -987,7 +990,7 @@ class ReportTest(absltest.TestCase):
     """Tests results_to_dataframe with H2D, D2H, and D2D results asserting per-device bandwidth and absence of per-chip bandwidth."""
     h2d_res = _make_result(
         "HostToDeviceBenchmark",
-        params={"dtype": "float32", "data_size_mib": 64},
+        params={"dtype": "float32", "data_size": "64MiB"},
         metrics={
             "wall_clock_avg_ms": 5.0,
             "wall_clock_bandwidth_per_device_gb_s": 12.8,
@@ -995,7 +998,7 @@ class ReportTest(absltest.TestCase):
     )
     d2h_res = _make_result(
         "DeviceToHostBenchmark",
-        params={"dtype": "float32", "data_size_mib": 64},
+        params={"dtype": "float32", "data_size": "64MiB"},
         metrics={
             "wall_clock_avg_ms": 4.0,
             "wall_clock_bandwidth_per_device_gb_s": 16.0,

@@ -10,6 +10,7 @@ from accelerator_microbenchmarks.core import constants
 from accelerator_microbenchmarks.core import dtypes
 from accelerator_microbenchmarks.core import registry
 from accelerator_microbenchmarks.core import report
+from accelerator_microbenchmarks.core import units
 from accelerator_microbenchmarks.core import utils
 import jax
 import jax.numpy as jnp
@@ -37,18 +38,25 @@ class TransferBackend(constants.ParamEnum):
 
 
 @dataclasses.dataclass
-class HostDeviceParams(base.ScopeParamsMixin, base.SingleDtypeBenchmarkParams):
+class HostDeviceParams(
+    base.DataSizeParamsMixin,
+    base.ScopeParamsMixin,
+    base.SingleDtypeBenchmarkParams,
+):
   """Parameters for Host-to-Device and Device-to-Host benchmarks."""
 
   # rows_per_device and get_total_bytes() count itemsize bytes per element,
   # while tpu_sync DMAs the packed on-device size.
   ALLOW_SUB_BYTE_DTYPES = False
 
-  data_size_mib: int = dataclasses.field(
-      default=64,
+  data_size: units.ByteSize = dataclasses.field(
+      default=units.ByteSize("64MiB"),
       metadata={
-          "min": 1,
-          "help": "Transfer payload size per device in Mebibytes (MiB).",
+          "help": (
+              "Transfer payload size per device: a whole number with an IEC"
+              " unit (B, KiB, MiB, GiB, TiB), e.g. '4KiB', '64MiB', '1GiB'."
+              f" Must be a whole number of {_COLUMNS}-element rows of dtype."
+          ),
       },
   )
   transfer_backend: TransferBackend = dataclasses.field(
@@ -71,9 +79,19 @@ class HostDeviceParams(base.ScopeParamsMixin, base.SingleDtypeBenchmarkParams):
       },
   )
 
-  @property
-  def data_size_bytes(self) -> int:
-    return self.data_size_mib * 1024 * 1024
+  def __post_init__(self):
+    super().__post_init__()
+    # The transfer buffers hold whole rows of _COLUMNS elements per device, so
+    # any other size would be rounded down and misreport the bytes moved.
+    itemsize = jnp.dtype(dtypes.parse_dtype(self.dtype)).itemsize
+    row_bytes = _COLUMNS * itemsize
+    num_bytes = self.data_size_bytes
+    if num_bytes == 0 or num_bytes % row_bytes:
+      raise ValueError(
+          f"data_size={self.data_size} ({num_bytes} bytes) must be a positive"
+          f" multiple of {row_bytes} bytes per device (whole rows of"
+          f" {_COLUMNS} {self.dtype} elements, {itemsize} bytes each)."
+      )
 
 
 class _HostDeviceBenchmark(base.BaseBenchmark[HostDeviceParams]):
@@ -92,7 +110,8 @@ class _HostDeviceBenchmark(base.BaseBenchmark[HostDeviceParams]):
       ("scope", report.format_str),
       ("local_index", report.format_str),
       ("num_devices", report.format_str),
-      ("data_size_mib", report.format_str),
+      ("data_size", report.format_str),
+      ("data_size_bytes", report.format_str),
       ("wall_clock_p50_ms", report.format_4f),
       ("wall_clock_bandwidth_per_device_gb_s", report.format_2f),
       ("wall_clock_bandwidth_per_chip_gb_s", report.format_2f),
@@ -151,7 +170,7 @@ class _HostDeviceBenchmark(base.BaseBenchmark[HostDeviceParams]):
   def get_run_identifier(self) -> str:
     return (
         f"{self.config.transfer_backend}_scope_{self.config.scope}"
-        f"_idx_{self.config.local_index}_size_{self.config.data_size_mib}mib"
+        f"_idx_{self.config.local_index}_size_{self.config.data_size}"
     )
 
   def setup(self):
@@ -161,6 +180,7 @@ class _HostDeviceBenchmark(base.BaseBenchmark[HostDeviceParams]):
     self.sharding = jax.sharding.NamedSharding(
         self.mesh, self.get_partition_spec()
     )
+    self._probe_exact_on_device_size()
     if self.use_tpu_sync:
       self.device_array = self._make_device_array(self._make_host_shard())
       # One block per device shard covers the full per-device payload, so the
@@ -183,15 +203,50 @@ class _HostDeviceBenchmark(base.BaseBenchmark[HostDeviceParams]):
       finally:
         self.device_array = None
 
+  def _shard_shape(self) -> tuple[int, ...]:
+    """Returns the shape of one device shard of the transfer buffer."""
+    if self.use_tpu_sync:
+      return (1, self.rows_per_device, _COLUMNS)
+    return (self.rows_per_device, _COLUMNS)
+
   def _make_host_shard(self) -> np.ndarray:
     """Returns a random host payload with the shape of one device shard."""
     dtype = dtypes.parse_dtype(self.config.dtype)
-    shard_shape = (
-        (1, self.rows_per_device, _COLUMNS)
-        if self.use_tpu_sync
-        else (self.rows_per_device, _COLUMNS)
-    )
-    return utils.random_bits_array(shard_shape, dtype)
+    return utils.random_bits_array(self._shard_shape(), dtype)
+
+  def _probe_exact_on_device_size(self) -> None:
+    """Checks that one device shard occupies `data_size` bytes, then releases it.
+
+    The reported size and bandwidth count `data_size` bytes per device. An
+    accelerator may pad a buffer on device depending on its dtype and shape,
+    and `tpu_sync` transfers the whole on-device buffer, so a padded buffer
+    would move more bytes than reported. Because the on-device size depends
+    only on shard shape and dtype (not contents), probing one zero-filled shard
+    in setup() covers both directions and both backends.
+
+    Raises:
+      ValueError: If the on-device size of the probe shard is not `data_size`
+        bytes.
+    """
+    dtype = dtypes.parse_dtype(self.config.dtype)
+    device = self.get_devices_to_measure()[0]
+    probe = jax.device_put(np.zeros(self._shard_shape(), dtype), device)
+    try:
+      num_bytes = self.config.data_size_bytes
+      on_device_bytes = probe.addressable_shards[
+          0
+      ].data.on_device_size_in_bytes()
+      if on_device_bytes != num_bytes:
+        raise ValueError(
+            f"data_size={self.config.data_size} ({num_bytes} bytes) cannot be"
+            " transferred exactly with"
+            f" transfer_backend='{self.config.transfer_backend}': the"
+            f" {tuple(probe.shape)} {self.config.dtype} buffer occupies"
+            f" {on_device_bytes} bytes on device {device}. Use a data_size"
+            " that the device stores without padding."
+        )
+    finally:
+      probe.delete()
 
   def _make_device_array(self, host_shard: np.ndarray) -> jax.Array:
     """Builds the sharded device buffer by placing `host_shard` on each device.
@@ -204,6 +259,9 @@ class _HostDeviceBenchmark(base.BaseBenchmark[HostDeviceParams]):
 
     Returns:
       A ready, sharded device array of shape `get_buffer_shape()`.
+
+    Raises:
+      ValueError: If setup() has not run.
     """
     if self.sharding is None:
       raise ValueError("setup() must be called before creating device arrays.")
@@ -211,10 +269,9 @@ class _HostDeviceBenchmark(base.BaseBenchmark[HostDeviceParams]):
         jax.device_put(host_shard, device)
         for device in self.get_devices_to_measure()
     ]
-    device_array = jax.make_array_from_single_device_arrays(
+    return jax.make_array_from_single_device_arrays(
         self.get_buffer_shape(), self.sharding, shards
-    )
-    return device_array.block_until_ready()
+    ).block_until_ready()
 
   def _require_kv_manager(self) -> kv_cache_manager.KVCacheManager:
     if self.kv_manager is None:
@@ -228,7 +285,10 @@ class _HostDeviceBenchmark(base.BaseBenchmark[HostDeviceParams]):
     return float(self.config.data_size_bytes * self.num_transfer_devices)
 
   def get_workload_metadata(self) -> dict[str, Any]:
-    return {"num_devices": self.num_transfer_devices}
+    return {
+        "num_devices": self.num_transfer_devices,
+        "data_size_bytes": self.config.data_size_bytes,
+    }
 
   def get_peak_host_link_bandwidth(self) -> float | None:
     """Returns the host link peak (GB/s) for the devices at `config.scope`.
