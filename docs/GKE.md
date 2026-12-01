@@ -1,17 +1,23 @@
-
 # Running on GKE
 
-This guide walks through how to run **TPUMS (TPU Microbenchmark Suite)** benchmarks across single-host and multi-host TPU topologies (`tpu7x` and `v6e`) on **Google Kubernetes Engine (GKE)**, with optional result and XProf trace export to Google Cloud Storage (GCS).
+This guide walks through how to run **TPUMS (TPU Microbenchmark Suite)**
+benchmarks across single-host and multi-host TPU topologies (`tpu7x` and `v6e`)
+on **Google Kubernetes Engine (GKE)**, with optional result and XProf trace
+export to Google Cloud Storage (GCS).
 
 > [!TIP]
-> For running automated multi-benchmark suites across multiple topologies and generating consolidated Markdown/HTML reports, see **[`docs/AUTOMATION.md`](AUTOMATION.md)**.
+> For running automated multi-benchmark suites across multiple topologies and
+> generating consolidated Markdown/HTML reports, see
+> **[`docs/AUTOMATION.md`](AUTOMATION.md)**.
 
 ---
 
 <a id="1-tpu-topology--node-pool-sizing-tpu7x--v6e"></a>
 ## 1. TPU Topology & Node Pool Sizing (`tpu7x` & `v6e`)
 
-The same [`templates/gke_job_template.yaml`](../templates/gke_job_template.yaml) manifest supports both single-host and multi-host TPU runs on GKE. Match the following four hardware sizing values to your target GKE TPU node pool:
+The same [`templates/gke_job_template.yaml`](../templates/gke_job_template.yaml)
+manifest supports both single-host and multi-host TPU runs on GKE. Match the
+following four hardware sizing values to your target GKE TPU node pool:
 
 - **`ACCELERATOR_TYPE`**: GKE accelerator node label (`cloud.google.com/gke-tpu-accelerator` — `tpu7x` for Ironwood or `tpu-v6e-slice` for Trillium).
 - **`TOPOLOGY`**: Physical TPU topology (`cloud.google.com/gke-tpu-topology` — e.g., `2x2x1`, `4x4x4`, `2x2`, `2x4`).
@@ -39,10 +45,13 @@ Each `v6e` chip contains **1 logical TensorCore (JAX device)** (4 physical chips
 > [!IMPORTANT]
 > **`v6e` `2x4` (8-Chip) Machine-Type Sizing**
 >
-> Check your node pool's allocatable `CHIPS` (`google.com/tpu`) count (`4` vs. `8`) before launching a `2x4` job:
+> Check your node pool's allocatable `CHIPS` (`google.com/tpu`) count (`4` vs.
+> `8`) before launching a `2x4` job:
 >
-> - **Multi-Host (`ct6e-standard-4t`)**: 2 hosts × 4 chips/host (`NUM_HOSTS=2`, `CHIPS_PER_NODE=4`).
-> - **Single-Host (`ct6e-standard-8t`)**: 1 host × 8 chips/host (`NUM_HOSTS=1`, `CHIPS_PER_NODE=8`).
+> - **Multi-Host (`ct6e-standard-4t`)**: 2 hosts × 4 chips/host (`NUM_HOSTS=2`,
+>   `CHIPS_PER_NODE=4`).
+> - **Single-Host (`ct6e-standard-8t`)**: 1 host × 8 chips/host (`NUM_HOSTS=1`,
+>   `CHIPS_PER_NODE=8`).
 
 | `ACCELERATOR_TYPE` | `TOPOLOGY` | Mode (Machine Type) | Physical Chips | Logical JAX Devices | Hosts (`NUM_HOSTS`) | `CHIPS_PER_NODE` | Pre-Configured Config Directory |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -68,7 +77,8 @@ Ensure you have the following before launching a job:
 1. **GKE Cluster & TPU Node Pool**: Access to a GKE cluster with a `tpu7x` or `v6e` node pool.
 2. **Local CLI Utilities**: `gcloud`, `kubectl`, and `envsubst` (`gettext`) installed locally.
 
-Authenticate `kubectl` against your target GKE cluster and inspect your TPU node pool labels:
+Authenticate `kubectl` against your target GKE cluster and inspect your TPU node
+pool labels:
 
 ```bash
 gcloud container clusters get-credentials <CLUSTER_NAME> \
@@ -83,14 +93,31 @@ kubectl get nodes -l cloud.google.com/gke-tpu-accelerator \
 <a id="step-2-configure-templatesgke_job_templateyaml"></a>
 ### Step 2: Configure `templates/gke_job_template.yaml`
 
-The repository provides [`templates/gke_job_template.yaml`](../templates/gke_job_template.yaml) to run single-host and multi-host TPUMS benchmarks on GKE. On each scheduled TPU host, the job automatically:
+The repository provides
+[`templates/gke_job_template.yaml`](../templates/gke_job_template.yaml) to run
+single-host and multi-host TPUMS benchmarks on GKE. On each scheduled TPU host,
+the job automatically:
 
 - Coordinates multi-host network discovery across all TPU workers in the topology.
 - Clones this repository and installs required package dependencies.
 - Executes `tpums benchmark run-config` for your selected YAML configuration.
 - Optionally uploads benchmark reports and XProf hardware traces to Google Cloud Storage (GCS).
 
-Set the following environment variables before rendering [`templates/gke_job_template.yaml`](../templates/gke_job_template.yaml) with `envsubst`:
+> [!NOTE]
+> **Template Defaults & Constraints (`templates/gke_job_template.yaml`)**
+>
+> - **Namespace**: Both `Service` and `Job` hardcode `namespace: default`. To
+>   deploy into another namespace, edit both `metadata.namespace` fields in the
+>   manifest before applying (`kubectl apply -n <other>` fails on mismatch).
+> - **Container Image**: Hardcodes
+>   `us-docker.pkg.dev/cloud-tpu-images/jax-ai-image/tpu:latest`.
+> - **Git Checkout**: Clones the GitHub `main` branch
+>   (`git clone --depth 1 --branch main`), so unpushed local config or source
+>   changes are ignored unless you edit the clone URL/branch in the template.
+
+Set the following environment variables before rendering
+[`templates/gke_job_template.yaml`](../templates/gke_job_template.yaml) with
+`envsubst`:
 
 | Environment Variable | Required? | Purpose & What to Assign |
 | :--- | :--- | :--- |
@@ -106,12 +133,17 @@ Set the following environment variables before rendering [`templates/gke_job_tem
 > [!NOTE]
 > **GCS Bucket Permissions (When `GCS_OUTPUT_DIR` or `GCS_XPROF_DIR` is Set)**
 >
-> Ensure your GKE node pool service account (or GKE Workload Identity principal `<project>.svc.id.goog`) has `roles/storage.objectUser` (`storage.objects.create`) permission on the target GCS bucket. Uploads are non-fatal, so missing bucket permissions will not fail the benchmark `Job`.
+> Ensure your GKE node pool service account (or GKE Workload Identity principal
+> `<project>.svc.id.goog`) has `roles/storage.objectUser`
+> (`storage.objects.create`) permission on the target GCS bucket. Uploads are
+> non-fatal, so missing bucket permissions will not fail the benchmark `Job`.
 
 <a id="step-3-launch-a-benchmark-job"></a>
 ### Step 3: Launch a Benchmark Job
 
-Run the following commands from the repository root to render [`templates/gke_job_template.yaml`](../templates/gke_job_template.yaml) and submit the workload to your cluster:
+Run the following commands from the repository root to render
+[`templates/gke_job_template.yaml`](../templates/gke_job_template.yaml) and
+submit the workload to your cluster:
 
 #### Example A: Single-Host Compute (`gemm` on `tpu7x` `2x2x1` — 1 Host / 4 Chips / 8 Devices)
 
@@ -167,7 +199,8 @@ envsubst '${WORKLOAD_NAME} ${ACCELERATOR_TYPE} ${TOPOLOGY} ${NUM_HOSTS} ${CHIPS_
 
 #### Example D: Multi-Host Collective (`all_gather` on `v6e` `2x4` `ct6e-standard-4t` — 2 Hosts / 8 Chips / 8 Devices)
 
-For a multi-host `v6e` `2x4` topology (`2` hosts of `ct6e-standard-4t`), set `NUM_HOSTS=2` and `CHIPS_PER_NODE=4`:
+For a multi-host `v6e` `2x4` topology (`2` hosts of `ct6e-standard-4t`), set
+`NUM_HOSTS=2` and `CHIPS_PER_NODE=4`:
 
 ```bash
 export WORKLOAD_NAME="tpums-v6e-allgather-2x4"
@@ -186,12 +219,13 @@ envsubst '${WORKLOAD_NAME} ${ACCELERATOR_TYPE} ${TOPOLOGY} ${NUM_HOSTS} ${CHIPS_
 <a id="step-4-monitor-logs-inspect-gcs-results--clean-up"></a>
 ### Step 4: Monitor Logs, Inspect GCS Results & Clean Up
 
-Monitor the running `Job`, inspect exported GCS artifacts, and delete the Kubernetes resources when finished:
+Monitor the running `Job`, inspect exported GCS artifacts, and delete the
+Kubernetes resources when finished:
 
 ```bash
 # 1. Check pod scheduling status and stream logs from Process 0
 kubectl get pods -l job-name="${WORKLOAD_NAME}" -o wide
-kubectl logs -f job/"${WORKLOAD_NAME}"
+kubectl logs -f -l job-name="${WORKLOAD_NAME}",batch.kubernetes.io/job-completion-index=0
 
 # 2. List per-process exported CSV, JSON, and XProf artifacts in GCS (if enabled)
 gcloud storage ls "${GCS_OUTPUT_DIR}/**"
@@ -203,7 +237,10 @@ kubectl delete job/"${WORKLOAD_NAME}" svc/"${WORKLOAD_NAME}-svc"
 
 #### Exported GCS Directory Layout
 
-When `GCS_OUTPUT_DIR` and/or `GCS_XPROF_DIR` are configured, each host (pod) in the topology exports its outputs to a dedicated `process_<index>/` subdirectory (`process_0/` for single-host runs; `process_0/`, `process_1/`, ..., `process_<NUM_HOSTS-1>/` for multi-host runs):
+When `GCS_OUTPUT_DIR` and/or `GCS_XPROF_DIR` are configured, each host (pod) in
+the topology exports its outputs to a dedicated `process_<index>/` subdirectory
+(`process_0/` for single-host runs; `process_0/`, `process_1/`, ...,
+`process_<NUM_HOSTS-1>/` for multi-host runs):
 
 ```text
 gs://<your-gcs-bucket>/tpums/<WORKLOAD_NAME>/
@@ -218,9 +255,13 @@ gs://<your-gcs-bucket>/tpums/<WORKLOAD_NAME>/
 │       └── execution.log
 └── xprof/                            # Uploaded when GCS_XPROF_DIR is set
     ├── process_0/
-    │   └── <benchmark_case>/plugins/profile/<run>/<pod>.xplane.pb
+    │   └── <benchmark_case>/plugins/profile/<run>/
+    │       ├── <pod>.xplane.pb
+    │       └── <pod>.trace.json.gz
     └── process_1/
-        └── <benchmark_case>/plugins/profile/<run>/<pod>.xplane.pb
+        └── <benchmark_case>/plugins/profile/<run>/
+            ├── <pod>.xplane.pb
+            └── <pod>.trace.json.gz
 ```
 
 - **`summary.csv`**: Tabular summary of all executed configurations, platform metadata (`process_index`, `slice_count`, `slice_index`), and `xprof_*` / `wall_clock_*` metrics.

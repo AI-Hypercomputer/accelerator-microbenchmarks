@@ -1,11 +1,11 @@
-
 # Benchmark Reference
 
 Parameters, default values, metric conventions, and roofline/bandwidth formulas
 for every TPUMS benchmark.
 
 > [!TIP]
-> For installation, CLI usage, and YAML configuration instructions, see the main **[`README.md`](../README.md)**.
+> For installation, CLI usage, and YAML configuration instructions, see the main
+> **[`README.md`](../README.md)**.
 
 ---
 
@@ -33,10 +33,10 @@ Every benchmark supports the following baseline execution parameters:
 > Dtype fields accept
 > [`core/dtypes.py`](../src/accelerator_microbenchmarks/core/dtypes.py) `DType`
 > values, narrowed per field by `DTYPE_CONSTRAINTS` (see `--help` choices;
-> 64-bit `float64`/`int64` require `JAX_ENABLE_X64=1`). Benchmarks that count
-> 1 byte/element (`hbm`, collectives, `device_to_device`, `host_to_device`,
-> `device_to_host`, 2D activation/norm ops, and `rope`) reject sub-byte types
-> (`int4`, `float4_e2m1fn`).
+> 64-bit `float64`/`int64` require `JAX_ENABLE_X64=1`). Benchmarks that opt out
+> via `ALLOW_SUB_BYTE_DTYPES = False` (`hbm`, collectives, `device_to_device`,
+> `host_to_device`, `device_to_host`, 2D activation/norm ops, and `rope`)
+> reject sub-byte types (`int4`, `float4_e2m1fn`).
 
 <a id="per-device-vs-per-chip-scaling"></a>
 ### 1.2 Throughput & Bandwidth Metric Conventions (`<timing_domain>_<metric_type>_<hardware_scope>`)

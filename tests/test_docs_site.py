@@ -1,8 +1,10 @@
 """Unit tests for the TPUMS MkDocs documentation site and build hooks."""
 
+import ast
 import dataclasses
 import os
 import re
+import tomllib
 from typing import Any
 
 from absl import flags
@@ -109,6 +111,113 @@ def _collect_anchors(markdown: str) -> set[str]:
   for match in re.finditer(r"(?m)^#{1,6}\s+(.+?)\s*$", stripped):
     anchors.add(_github_heading_slug(match.group(1)))
   return anchors
+
+
+_UNDOCUMENTED_AUTOMATION_FLAGS = frozenset({
+    # CI metadata overrides and low-level polling/template knobs intentionally
+    # omitted from docs/AUTOMATION.md.
+    "--git-commit",
+    "--jax-version",
+    "--libtpu-version",
+    "--poll-interval",
+    "--priority",
+    "--template-path",
+})
+
+
+def _collect_yaml_envsubst_vars(
+    obj: Any, *, key: str | None = None
+) -> set[str]:
+  """Extracts `${VAR}` manifest placeholders, skipping container shell scripts."""
+  if key == "command":
+    return set()
+  if isinstance(obj, dict):
+    found: set[str] = set()
+    for child_key, child_val in obj.items():
+      found.update(_collect_yaml_envsubst_vars(child_val, key=child_key))
+    return found
+  if isinstance(obj, list):
+    found = set()
+    for item in obj:
+      found.update(_collect_yaml_envsubst_vars(item))
+    return found
+  if isinstance(obj, str):
+    return set(re.findall(r"\$\{([A-Z][A-Z0-9_]*)\}", obj))
+  return set()
+
+
+def _extract_env_var_names(py_source: str) -> set[str]:
+  """Extracts env var names read via `os.environ.get` or `os.getenv`."""
+  tree = ast.parse(py_source)
+  env_vars: set[str] = set()
+  for node in ast.walk(tree):
+    if not (
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+    ):
+      continue
+    if node.func.attr not in ("get", "getenv") or not node.args:
+      continue
+    func_name = ast.unparse(node.func)
+    if func_name not in ("os.environ.get", "os.getenv"):
+      continue
+    arg0 = node.args[0]
+    if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+      env_vars.add(arg0.value)
+  return env_vars
+
+
+def _extract_argparse_flags(py_source: str) -> set[str]:
+  """Extracts `--flag` names registered via `add_argument(...)` in `py_source`."""
+  tree = ast.parse(py_source)
+  flag_names: set[str] = set()
+
+  for node in ast.walk(tree):
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+      if node.func.attr != "add_argument" or not node.args:
+        continue
+      arg0 = node.args[0]
+      if (
+          isinstance(arg0, ast.Constant)
+          and isinstance(arg0.value, str)
+          and arg0.value.startswith("--")
+      ):
+        flag_names.add(arg0.value)
+        for kw in node.keywords:
+          if kw.arg == "action" and "BooleanOptionalAction" in ast.unparse(
+              kw.value
+          ):
+            flag_names.add(f"--no-{arg0.value[2:]}")
+    elif isinstance(node, ast.For):
+      if not (
+          isinstance(node.target, ast.Tuple)
+          and node.target.elts
+          and isinstance(node.target.elts[0], ast.Name)
+          and isinstance(node.iter, (ast.Tuple, ast.List))
+      ):
+        continue
+      loop_flag_var = node.target.elts[0].id
+      registers_flag = any(
+          isinstance(sub, ast.Call)
+          and isinstance(sub.func, ast.Attribute)
+          and sub.func.attr == "add_argument"
+          and sub.args
+          and isinstance(sub.args[0], ast.Name)
+          and sub.args[0].id == loop_flag_var
+          for sub in ast.walk(node)
+      )
+      if not registers_flag:
+        continue
+      for elem in node.iter.elts:
+        if isinstance(elem, ast.Tuple) and elem.elts:
+          first = elem.elts[0]
+          if (
+              isinstance(first, ast.Constant)
+              and isinstance(first.value, str)
+              and first.value.startswith("--")
+          ):
+            flag_names.add(first.value)
+
+  return flag_names
 
 
 def _iter_nav_targets(nav_entries: list[Any]) -> list[str]:
@@ -581,6 +690,117 @@ class DocsSiteTest(absltest.TestCase):
           os.path.isfile(cfg_abs),
           f"Missing sample config referenced in BENCHMARKS.md: {rel_cfg}",
       )
+
+  def test_readme_jax_badge_matches_pyproject(self):
+    """Verifies README.md JAX version badge matches pyproject.toml."""
+    pyproject_path = os.path.join(self.repo_root, "pyproject.toml")
+    with open(pyproject_path, "rb") as f:
+      pyproject = tomllib.load(f)
+    deps = pyproject.get("project", {}).get("dependencies", [])
+    jax_match = None
+    for dep in deps:
+      match = re.match(r"^jax(?:\[[^\]]+\])?\s*(?:==|>=)\s*(\d+\.\d+)", dep)
+      if match:
+        jax_match = match
+        break
+    if jax_match is None:
+      self.fail(
+          f"Could not find pinned jax dependency in pyproject.toml: {deps}"
+      )
+    expected_badge = f"JAX-{jax_match.group(1)}+"
+    readme_md = self._read_doc("README.md")
+    self.assertIn(
+        expected_badge,
+        readme_md,
+        f"README.md JAX badge should contain '{expected_badge}' to match"
+        " pyproject.toml.",
+    )
+
+  def test_gke_doc_covers_template_envsubst_vars(self):
+    """Verifies docs/GKE.md documents every envsubst var in gke_job_template."""
+    template_path = os.path.join(
+        self.repo_root, "templates", "gke_job_template.yaml"
+    )
+    with open(template_path, "r", encoding="utf-8") as f:
+      manifests = list(yaml.safe_load_all(f))
+    envsubst_vars: set[str] = set()
+    for manifest in manifests:
+      envsubst_vars.update(_collect_yaml_envsubst_vars(manifest))
+    self.assertNotEmpty(envsubst_vars)
+
+    gke_md = self._read_doc("docs/GKE.md")
+    for var in sorted(envsubst_vars):
+      with self.subTest(envsubst_var=var):
+        self.assertIn(
+            f"`{var}`",
+            gke_md,
+            f"docs/GKE.md does not document template variable '{var}'.",
+        )
+        self.assertIn(
+            f"${{{var}}}",
+            gke_md,
+            f"docs/GKE.md envsubst examples omit '${{{var}}}'.",
+        )
+
+  def test_automation_doc_covers_env_vars_and_flags(self):
+    """Verifies docs/AUTOMATION.md covers automation env vars, flags, and CLIs."""
+    automation_dir = os.path.join(self.repo_root, "automation")
+    with open(
+        os.path.join(automation_dir, "utils.py"), "r", encoding="utf-8"
+    ) as f:
+      utils_src = f.read()
+    env_vars = _extract_env_var_names(utils_src)
+    self.assertNotEmpty(env_vars)
+
+    defined_flags: set[str] = set()
+    for filename in (
+        "utils.py",
+        "suite_runner.py",
+        "workload_submitter.py",
+        "metrics_aggregator.py",
+        "report_generator.py",
+    ):
+      with open(
+          os.path.join(automation_dir, filename), "r", encoding="utf-8"
+      ) as f:
+        defined_flags.update(_extract_argparse_flags(f.read()))
+    self.assertNotEmpty(defined_flags)
+
+    expected_key_flags = {
+        "--dry-run",
+        "--upload-trace",
+        "--cleanup",
+        "--no-cleanup",
+        "--git-branch",
+        "--timeout-minutes",
+        "--declared-duration-minutes",
+        "--reservation-name",
+        "--output-report",
+    }
+    self.assertContainsSubset(expected_key_flags, defined_flags)
+
+    automation_md = self._read_doc("docs/AUTOMATION.md")
+    for env_var in sorted(env_vars):
+      with self.subTest(env_var=env_var):
+        self.assertIn(
+            f"`{env_var}`",
+            automation_md,
+            f"docs/AUTOMATION.md omits environment variable '{env_var}'.",
+        )
+
+    for flag in sorted(defined_flags - _UNDOCUMENTED_AUTOMATION_FLAGS):
+      with self.subTest(flag=flag):
+        self.assertRegex(
+            automation_md,
+            rf"(?<![\w-]){re.escape(flag)}(?![\w-])",
+            f"docs/AUTOMATION.md omits automation CLI flag '{flag}'.",
+        )
+
+    self.assertIn(
+        "metrics_aggregator",
+        automation_md,
+        "docs/AUTOMATION.md should document metrics_aggregator.",
+    )
 
 
 if __name__ == "__main__":
