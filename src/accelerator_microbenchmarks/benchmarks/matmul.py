@@ -19,6 +19,36 @@ _UNQUANTIZED_FLOAT_DTYPES = (
     jnp.bfloat16,
     jnp.float32,
 )
+# Largest magnitude of sampled integer operands, keeping int8 and wider
+# integer GEMMs well inside int32 accumulation.
+_MAX_INT_OPERAND_MAGNITUDE = 127
+
+
+def _rescaled_accumulator_dtype(
+    lhs_dtype: np.dtype, rhs_dtype: np.dtype, out_dtype: np.dtype
+) -> np.dtype:
+  """Returns the matmul accumulator dtype of a rescaled GEMM.
+
+  Integer x integer GEMMs accumulate in int32 (int64 for int64 operands), and
+  other GEMMs in float32 (float64 for 64-bit operands or a float64 output), so
+  the scaling factors apply to the full-precision product.
+
+  Args:
+    lhs_dtype: The A operand dtype.
+    rhs_dtype: The B operand dtype.
+    out_dtype: The output dtype.
+  """
+  int64, float64 = jnp.dtype(jnp.int64), jnp.dtype(jnp.float64)
+  if jnp.issubdtype(lhs_dtype, jnp.integer) and jnp.issubdtype(
+      rhs_dtype, jnp.integer
+  ):
+    return int64 if int64 in (lhs_dtype, rhs_dtype) else jnp.dtype(jnp.int32)
+  if float64 in (lhs_dtype, rhs_dtype, out_dtype) or int64 in (
+      lhs_dtype,
+      rhs_dtype,
+  ):
+    return float64
+  return jnp.dtype(jnp.float32)
 
 
 def _compute_dtype(lhs_dtype: str, rhs_dtype: str) -> str:
@@ -73,6 +103,13 @@ class MatmulShapeParams(base.BaseBenchmarkParams):
 class GemmParams(MatmulShapeParams):
   """Configuration parameters for GEMM benchmark."""
 
+  # `get_total_bytes()` counts dtype bits, which only numeric dtypes have.
+  DTYPE_CONSTRAINTS = {
+      "in_dtype": (jnp.integer, jnp.floating),
+      "rhs_dtype": (jnp.integer, jnp.floating),
+      "out_dtype": (jnp.integer, jnp.floating),
+  }
+
   rhs_dtype: dtypes.DType | str = base.dtype_field(
       default="",
       metadata={
@@ -109,6 +146,24 @@ class GemmParams(MatmulShapeParams):
       self.rhs_dtype = self.in_dtype
     super().__post_init__()
 
+  def with_generation_defaults(
+      self, param_defaults: dict[str, Any]
+  ) -> base.BaseBenchmarkParams:
+    # `dataclasses.replace()` passes the current rhs_dtype explicitly, so a
+    # generation-default in_dtype must also become the default rhs_dtype.
+    if (
+        param_defaults
+        and "in_dtype" in param_defaults
+        and "in_dtype" not in self._explicit_fields
+        and "rhs_dtype" not in param_defaults
+        and "rhs_dtype" not in self._explicit_fields
+    ):
+      param_defaults = {
+          **param_defaults,
+          "rhs_dtype": param_defaults["in_dtype"],
+      }
+    return super().with_generation_defaults(param_defaults)
+
 
 TGemmConfig = TypeVar("TGemmConfig", bound=base.BaseBenchmarkParams)
 TGemmParams = TypeVar("TGemmParams", bound=GemmParams)
@@ -117,6 +172,25 @@ TGemmParams = TypeVar("TGemmParams", bound=GemmParams)
 def _sample_normal(key: jax.Array, shape: tuple[int, ...], dtype: Any):
   """Module-level so `jax.jit` reuses its compile cache across calls."""
   return jax.random.normal(key, shape).astype(dtype)
+
+
+def _sample_operand(
+    key: jax.Array, shape: tuple[int, ...], dtype: jax.typing.DTypeLike
+) -> jax.Array:
+  """Samples N(0, 1) floats, or non-zero integers for integer dtypes."""
+  if not jnp.issubdtype(dtype, jnp.integer):
+    return _sample_normal(key, shape, dtype)
+  # Truncating N(0, 1) to integers zeroes most elements (e.g. `int4` weights),
+  # so draw magnitudes in [1, min(dtype max, 127)], signed for signed dtypes.
+  max_value = min(
+      int(dtypes.get_dtype_max(jnp.dtype(dtype))), _MAX_INT_OPERAND_MAGNITUDE
+  )
+  if not jnp.issubdtype(dtype, jnp.signedinteger):
+    return jax.random.randint(key, shape, 1, max_value + 1).astype(dtype)
+  key_magnitude, key_sign = jax.random.split(key)
+  values = jax.random.randint(key_magnitude, shape, 1, max_value + 1)
+  values = values * jax.random.rademacher(key_sign, shape, dtype=values.dtype)
+  return values.astype(dtype)
 
 
 class BaseGemmBenchmark(base.BaseBenchmark[TGemmConfig]):
@@ -182,9 +256,21 @@ class BaseGemmBenchmark(base.BaseBenchmark[TGemmConfig]):
     array, so no data moves between devices. The result equals eager sampling
     with the same key.
     """
+    return self._replicated_sample(_sample_normal, key, shape, dtype)
+
+  def _replicated_sample(
+      self,
+      sample_fn: Callable[
+          [jax.Array, tuple[int, ...], jax.typing.DTypeLike], jax.Array
+      ],
+      key: jax.Array,
+      shape: tuple[int, ...],
+      dtype: jax.typing.DTypeLike,
+  ) -> jax.Array:
+    """Runs module-level `sample_fn` (e.g. `_sample_operand`) replicated."""
     # Replicated sharding for computation ops to avoid discrepancies
     generate = jax.jit(
-        _sample_normal,
+        sample_fn,
         static_argnums=(1, 2),
         out_shardings=self._replicated_sharding(),
     )
@@ -222,6 +308,17 @@ class GeneralizedGemmBenchmark(BaseGemmBenchmark[TGemmParams]):
 
   def setup(self):
     out_dtype = dtypes.parse_dtype(self.config.out_dtype)
+    # Rescaled GEMMs accumulate at full precision (see
+    # `_rescaled_accumulator_dtype`) before the cast to out_dtype; other GEMMs
+    # accumulate in out_dtype.
+    if self.config.use_scaling_factors:
+      dot_acc_dtype = _rescaled_accumulator_dtype(
+          dtypes.parse_dtype(self.config.in_dtype),
+          dtypes.parse_dtype(self.config.rhs_dtype),
+          out_dtype,
+      )
+    else:
+      dot_acc_dtype = out_dtype
     alpha = self.config.alpha
     beta = self.config.beta
 
@@ -238,16 +335,29 @@ class GeneralizedGemmBenchmark(BaseGemmBenchmark[TGemmParams]):
                 (lhs_contracting_dim, rhs_contracting_dim),
                 ((), ()),
             ),
-            preferred_element_type=out_dtype,
+            preferred_element_type=dot_acc_dtype,
         )
         if alpha != 1.0:
           out = out * alpha
-        if c is not None:
-          out = out + (c * beta if beta != 1.0 else c)
-        # Optional rescaling (row-wise scaling factors as requested)
+        # Row-wise SF0 (M, 1) and column-wise SF1 (1, N) rescaling of the
+        # quantized product as elementwise broadcast multiplies, which fuse
+        # into the matmul output epilogue instead of running a K=1
+        # (M, 1) @ (1, N) matmul. It runs before `+ beta * C`, so the
+        # unquantized C is not rescaled. Multiplying by SF0 and then SF1
+        # avoids materializing a 2D SF0 * SF1 tile in vector registers.
         if sf0 is not None and sf1 is not None:
-          # Assuming rowwise scaling factor SF0<M, 1> and SF1<1, N>
-          out = out * (sf0 @ sf1)
+          # Rescale in float32, or in float64 for 64-bit products or outputs.
+          float64 = jnp.dtype(jnp.float64)
+          scale_dtype = jnp.float32
+          if (
+              out.dtype in (jnp.dtype(jnp.int64), float64)
+              or out_dtype == float64
+          ):
+            scale_dtype = jnp.float64
+          out = (out.astype(scale_dtype) * sf0) * sf1
+        if c is not None:
+          c = c.astype(out.dtype)
+          out = out + (c * beta if beta != 1.0 else c)
         return out.astype(out_dtype)
 
     self._jit_fn = gemm_fn
@@ -284,30 +394,29 @@ class GeneralizedGemmBenchmark(BaseGemmBenchmark[TGemmParams]):
 
     # Resolve dtypes
     in_dtype = dtypes.parse_dtype(self.config.in_dtype)
+    out_dtype = dtypes.parse_dtype(self.config.out_dtype)
 
     key = jax.random.PRNGKey(self.config.seed)
     k1, k2, k3, k4, k5 = jax.random.split(key, 5)
 
-    # Data generation in HBM
-    # Note: JAX might require intermediate conversion for random.normal if
-    # dtypes aren't supported
+    # Data generation in HBM: N(0, 1) floats, and non-zero integers (see
+    # `_sample_operand`) for integer operands such as `int4` weights.
     a_shape = (k, m) if transpose_a else (m, k)
     b_shape = (n, k) if transpose_b else (k, n)
-    a = self._replicated_normal(k1, a_shape, in_dtype)
-    b = self._replicated_normal(
-        k2, b_shape, dtypes.parse_dtype(self.config.rhs_dtype)
+    a = self._replicated_sample(_sample_operand, k1, a_shape, in_dtype)
+    b = self._replicated_sample(
+        _sample_operand, k2, b_shape, dtypes.parse_dtype(self.config.rhs_dtype)
     )
 
-    # Optional scaling factors
+    # Optional scaling factors: SF0 is (M, 1) and SF1 is (1, N) in float32
+    # regardless of transpose_a / transpose_b.
     use_sf = self.config.use_scaling_factors
     sf0 = self._replicated_normal(k3, (m, 1), jnp.float32) if use_sf else None
     sf1 = self._replicated_normal(k4, (1, n), jnp.float32) if use_sf else None
 
     use_accumulator_matrix = True if self.config.beta != 0.0 else False
     c = (
-        self._replicated_normal(
-            k5, (m, n), dtypes.parse_dtype(self.config.out_dtype)
-        )
+        self._replicated_sample(_sample_operand, k5, (m, n), out_dtype)
         if use_accumulator_matrix
         else None
     )
@@ -351,10 +460,15 @@ class GeneralizedGemmBenchmark(BaseGemmBenchmark[TGemmParams]):
     bytes_out = m * n * out_itemsize
 
     # Optional memory traffic: Load C (M x N) when accumulator matrix is used (beta != 0.0).
-    # Note: Row-wise scaling factors (sf0, sf1) are small and ignored.
     bytes_c = m * n * out_itemsize if self.config.beta != 0.0 else 0
+    # Optional memory traffic: Load float32 SF0 (M x 1) and SF1 (1 x N).
+    bytes_sf = (
+        (m + n) * dtypes.get_dtype_bytes(dtypes.DType.FLOAT32)
+        if self.config.use_scaling_factors
+        else 0
+    )
 
-    return float(bytes_a + bytes_b + bytes_out + bytes_c)
+    return float(bytes_a + bytes_b + bytes_out + bytes_c + bytes_sf)
 
   def get_total_flops(self) -> float:
     m, k, n = self.config.m, self.config.k, self.config.n

@@ -1,5 +1,6 @@
 """Unit tests for matlmul.py."""
 
+import re
 from unittest import mock
 
 from absl.testing import absltest
@@ -17,6 +18,37 @@ import numpy as np
 
 # Set CPU backend for fast testing without TPU requirements
 jax.config.update("jax_platform_name", "cpu")
+
+
+def _stablehlo_ops_by_result(hlo: str) -> dict[str, str]:
+  """Maps each SSA result in the function with the dot_general to its line."""
+  func = next(f for f in hlo.split("func.func") if "stablehlo.dot_general" in f)
+  ops = {}
+  for line in func.splitlines():
+    match = re.match(r"\s*(%[\w#]+) = ", line)
+    if match:
+      ops[match.group(1)] = line
+  return ops
+
+
+def _consumer(ops: dict[str, str], result: str, op_name: str) -> str:
+  """Returns the result of the `op_name` op that uses `result`."""
+  return next(
+      r
+      for r, line in ops.items()
+      if op_name in line
+      and re.search(re.escape(result) + r"\b", line.split("=", 1)[1])
+  )
+
+
+def _operand_broadcasts(ops: dict[str, str], line: str, arg: str) -> bool:
+  """Returns whether an operand of `line` broadcasts function argument `arg`."""
+  operands = re.findall(r"%[\w#]+", line.split("=", 1)[1])
+  return any(
+      "broadcast" in ops.get(o, "")
+      and re.search(re.escape(arg) + r"\b", ops.get(o, ""))
+      for o in operands
+  )
 
 
 class GeneralizedGemmBenchmarkTest(parameterized.TestCase):
@@ -367,6 +399,16 @@ class GeneralizedGemmBenchmarkTest(parameterized.TestCase):
           },
           "m_32_k_64_n_128_bfloat16_to_bfloat16_ta_True_tb_True_alpha_0.5_beta_1.5_sf",
       ),
+      (
+          "fp8_explicit_matching_rhs_dtype",
+          {"in_dtype": "float8_e4m3fn", "rhs_dtype": "float8_e4m3fn"},
+          "m_32_k_64_n_128_float8_e4m3fn_to_bfloat16_ta_False_tb_False_alpha_1.0",
+      ),
+      (
+          "fp8_int4_mixed_rhs_dtype",
+          {"in_dtype": "float8_e4m3fn", "rhs_dtype": "int4"},
+          "m_32_k_64_n_128_float8_e4m3fn_to_bfloat16_ta_False_tb_False_alpha_1.0_rhs_int4",
+      ),
   )
   def test_get_run_identifier(self, kwargs_override, expected_identifier):
     """Test run identifier formatting across various configuration options."""
@@ -432,12 +474,12 @@ class GeneralizedGemmBenchmarkTest(parameterized.TestCase):
     # base_flops = 2 * 64 * 64 * 64 = 524288
     # scaling_flops = 2 * 64 * 64 = 8192
     # total_flops = 532480
-    # bytes = 24576
-    # intensity = 532480 / 24576
+    # bytes = 24576 + (64 + 64) * 4 (float32 SF0 and SF1) = 25088
+    # intensity = 532480 / 25088
     metrics = self.bm.calculate_metrics([1.0, 1.5, 2.0])
     self.assertEqual(metrics["total_flops"], 532480)
-    self.assertAlmostEqual(metrics["intensity"], 532480 / 24576)
-    self.assertAlmostEqual(self.bm.get_arithmetic_intensity(), 532480 / 24576)
+    self.assertAlmostEqual(metrics["intensity"], 532480 / 25088)
+    self.assertAlmostEqual(self.bm.get_arithmetic_intensity(), 532480 / 25088)
 
   def test_generate_inputs_with_accumulator_matrix(self):
     """Test generating inputs with accumulator matrix (beta != 0.0)."""
@@ -602,6 +644,289 @@ class GeneralizedGemmBenchmarkTest(parameterized.TestCase):
     """Verifies GeneralizedGemmBenchmark.get_compute_dtype returns in_dtype."""
     self._setup_benchmark(in_dtype="float8_e4m3fn", out_dtype="bfloat16")
     self.assertEqual(self.bm.get_compute_dtype(), "float8_e4m3fn")
+
+  def test_rhs_dtype_generation_defaults(self):
+    """rhs_dtype tracks in_dtype, including generation defaults."""
+    # Omitted rhs_dtype tracks in_dtype, including generation defaults.
+    self.assertEqual(matmul.GemmParams().rhs_dtype, "bfloat16")
+    self.assertEqual(
+        matmul.GemmParams(in_dtype="float8_e5m2").rhs_dtype, "float8_e5m2"
+    )
+    fp8_default = matmul.GemmParams().with_generation_defaults(
+        {"in_dtype": "float8_e4m3fn"}
+    )
+    self.assertEqual(fp8_default.in_dtype, "float8_e4m3fn")
+    self.assertEqual(fp8_default.rhs_dtype, "float8_e4m3fn")
+    w4a8_default = matmul.GemmParams().with_generation_defaults(
+        {"in_dtype": "float8_e5m2", "rhs_dtype": "int4"}
+    )
+    self.assertEqual(w4a8_default.rhs_dtype, "int4")
+    # Generation defaults never override explicitly set dtypes.
+    explicit_bf16 = matmul.GemmParams(
+        in_dtype="bfloat16"
+    ).with_generation_defaults({"in_dtype": "float8_e4m3fn"})
+    self.assertEqual(explicit_bf16.in_dtype, "bfloat16")
+    self.assertEqual(explicit_bf16.rhs_dtype, "bfloat16")
+    explicit_w4a8 = matmul.GemmParams(
+        in_dtype="float8_e4m3fn", rhs_dtype="int4"
+    ).with_generation_defaults({"in_dtype": "float8_e5m2"})
+    self.assertEqual(explicit_w4a8.in_dtype, "float8_e4m3fn")
+    self.assertEqual(explicit_w4a8.rhs_dtype, "int4")
+
+  @parameterized.named_parameters(
+      ("normal", False, (64, 128)),
+      ("transposed_b", True, (128, 64)),
+  )
+  def test_generate_inputs_fp8_int4(self, transpose_b, expected_b_shape):
+    """B uses rhs_dtype, C uses out_dtype, and SF0/SF1 ignore transposes."""
+    self._setup_benchmark(
+        m=32,
+        k=64,
+        n=128,
+        in_dtype="float8_e4m3fn",
+        rhs_dtype="int4",
+        transpose_a=True,
+        transpose_b=transpose_b,
+        use_scaling_factors=True,
+        beta=1.0,
+    )
+    a, b, sf0, sf1, c = self.bm.generate_inputs()
+    self.assertEqual((a.shape, a.dtype), ((64, 32), jnp.float8_e4m3fn))
+    self.assertEqual((b.shape, b.dtype), (expected_b_shape, jnp.int4))
+    self.assertEqual((sf0.shape, sf0.dtype), ((32, 1), jnp.float32))
+    self.assertEqual((sf1.shape, sf1.dtype), ((1, 128), jnp.float32))
+    self.assertEqual((c.shape, c.dtype), ((32, 128), jnp.bfloat16))
+    # Integer operands are non-zero and span the int4 range [-7, 7].
+    b_values = np.asarray(b).astype(np.int32)
+    self.assertTrue(np.all(b_values != 0))
+    self.assertEqual(b_values.min(), -7)
+    self.assertEqual(b_values.max(), 7)
+
+  @parameterized.named_parameters(
+      ("fp8_fp8_to_bf16", "float8_e4m3fn", "float8_e4m3fn", "bfloat16"),
+      ("fp8_int4_to_bf16", "float8_e4m3fn", "int4", "bfloat16"),
+      ("e5m2_int4_to_f32", "float8_e5m2", "int4", "float32"),
+      ("fp8_fp8_to_f32", "float8_e4m3fn", "float8_e4m3fn", "float32"),
+  )
+  def test_run_op_rescaling_accumulates_in_float32(
+      self, in_dtype, rhs_dtype, out_dtype
+  ):
+    """FP8 and W4A8 outputs match a float32 reference with rescaling."""
+    self._setup_benchmark(
+        m=32,
+        k=64,
+        n=128,
+        in_dtype=in_dtype,
+        rhs_dtype=rhs_dtype,
+        out_dtype=out_dtype,
+        transpose_b=True,
+        use_scaling_factors=True,
+    )
+    a, b, sf0, sf1 = self.bm.generate_inputs()
+    out = self.bm.run_op(a, b, sf0, sf1)
+    self.assertEqual(out.dtype, jnp.dtype(out_dtype))
+    a_f32 = np.asarray(a).astype(np.float32)
+    b_f32 = np.asarray(b).astype(np.float32)
+    expected = (a_f32 @ b_f32.T) * (np.asarray(sf0) * np.asarray(sf1))
+    rtol = 1e-2 if out_dtype == "bfloat16" else 1e-5
+    np.testing.assert_allclose(
+        np.asarray(out).astype(np.float32), expected, rtol=rtol, atol=1e-3
+    )
+
+  def test_run_op_int8_accumulates_in_int32(self):
+    self._setup_benchmark(m=32, k=256, n=16, in_dtype="int8", out_dtype="int32")
+    a, b, _, _ = self.bm.generate_inputs()
+    out = self.bm.run_op(a, b)
+    self.assertEqual(out.dtype, jnp.int32)
+    expected = np.asarray(a).astype(np.int32) @ np.asarray(b).astype(np.int32)
+    # Products of int8 operands overflow int8 accumulation.
+    self.assertGreater(np.abs(expected).max(), 127)
+    np.testing.assert_array_equal(np.asarray(out), expected)
+
+  def test_rescaling_is_elementwise_not_matmul(self):
+    """The f32 product is scaled by broadcast SF0, then by broadcast SF1."""
+    self._setup_benchmark(in_dtype="float8_e4m3fn", use_scaling_factors=True)
+    inputs = self.bm.generate_inputs()
+    jit_fn = self.bm._jit_fn  # pylint: disable=protected-access
+    hlo = jit_fn.lower(*inputs).as_text()
+    self.assertEqual(hlo.count("stablehlo.dot_general"), 1)
+    ops = _stablehlo_ops_by_result(hlo)
+    dot = next(r for r, line in ops.items() if "stablehlo.dot_general" in line)
+    self.assertRegex(ops[dot], r"-> tensor<64x64xf32>")
+    by_sf0 = _consumer(ops, dot, "stablehlo.multiply")
+    by_sf1 = _consumer(ops, by_sf0, "stablehlo.multiply")
+    self.assertTrue(_operand_broadcasts(ops, ops[by_sf0], "%arg2"))
+    self.assertTrue(_operand_broadcasts(ops, ops[by_sf1], "%arg3"))
+
+  def test_rescaled_int8_accumulates_in_int32(self):
+    """Rescaled int8 x int8 GEMMs accumulate in int32 before rescaling."""
+    self._setup_benchmark(
+        in_dtype="int8", out_dtype="bfloat16", use_scaling_factors=True
+    )
+    inputs = self.bm.generate_inputs()
+    jit_fn = self.bm._jit_fn  # pylint: disable=protected-access
+    hlo = jit_fn.lower(*inputs).as_text()
+    ops = _stablehlo_ops_by_result(hlo)
+    dot = next(r for r, line in ops.items() if "stablehlo.dot_general" in line)
+    self.assertRegex(ops[dot], r"-> tensor<64x64xi32>")
+    a, b, sf0, sf1 = inputs
+    product = np.asarray(a).astype(np.int32) @ np.asarray(b).astype(np.int32)
+    expected = (product.astype(np.float32) * np.asarray(sf0)) * np.asarray(sf1)
+    np.testing.assert_allclose(
+        np.asarray(self.bm.run_op(*inputs)).astype(np.float32),
+        expected,
+        rtol=1e-2,
+        atol=1e-2,
+    )
+
+  @parameterized.named_parameters(
+      ("float64_to_float64", "float64", "float64", "float64", 1e-12),
+      ("float64_to_float32", "float64", "float64", "float32", 1e-6),
+      ("int64_to_int64", "int64", "int64", "int64", 0.0),
+      ("int64_x_float32_to_float32", "int64", "float32", "float32", 1e-6),
+  )
+  def test_rescaled_64_bit_gemms(self, in_dtype, rhs_dtype, out_dtype, rtol):
+    """Rescaled 64-bit GEMMs accumulate and rescale in 64 bits under x64."""
+    with jax.enable_x64(True):
+      self._setup_benchmark(
+          m=16,
+          k=32,
+          n=8,
+          in_dtype=in_dtype,
+          rhs_dtype=rhs_dtype,
+          out_dtype=out_dtype,
+          use_scaling_factors=True,
+      )
+      a, b, sf0, sf1 = self.bm.generate_inputs()
+      out = self.bm.run_op(a, b, sf0, sf1)
+      self.assertEqual(out.dtype, jnp.dtype(out_dtype))
+      product = np.asarray(a).astype(np.float64) @ np.asarray(b).astype(
+          np.float64
+      )
+      expected = (product * np.asarray(sf0)) * np.asarray(sf1)
+      np.testing.assert_allclose(
+          np.asarray(out),
+          expected.astype(out_dtype),
+          rtol=rtol,
+          atol=1e-6 if rtol else 0,
+      )
+
+  @parameterized.named_parameters(
+      ("bf16", "bfloat16", "bfloat16", "bfloat16", 64 * 64 * 2 * 3),
+      ("fp8", "float8_e4m3fn", "float8_e4m3fn", "bfloat16", 64 * 64 * 4),
+      ("fp8_int4", "float8_e4m3fn", "int4", "bfloat16", 64 * 64 * 3.5),
+      ("fp4", "float4_e2m1fn", "float4_e2m1fn", "bfloat16", 64 * 64 * 3),
+  )
+  def test_get_total_bytes_counts_packed_rhs(
+      self, in_dtype, rhs_dtype, out_dtype, expected_bytes
+  ):
+    """Sub-byte operands such as int4 and fp4 count 0.5 bytes per element."""
+    self._setup_benchmark(
+        in_dtype=in_dtype, rhs_dtype=rhs_dtype, out_dtype=out_dtype
+    )
+    self.assertEqual(self.bm.get_total_bytes(), expected_bytes)
+
+  def test_get_total_bytes_counts_scaling_factors(self):
+    """Rescaled W4A8 decode also reads float32 SF0 (M) and SF1 (N)."""
+    m, k, n = 1, 512, 32768
+    self._setup_benchmark(
+        m=m,
+        k=k,
+        n=n,
+        in_dtype="float8_e4m3fn",
+        rhs_dtype="int4",
+        use_scaling_factors=True,
+    )
+    # A (1 B) + packed int4 B (0.5 B) + bfloat16 OUT (2 B) + SF0, SF1 (4 B).
+    expected = m * k + k * n * 0.5 + m * n * 2 + (m + n) * 4
+    self.assertEqual(self.bm.get_total_bytes(), expected)
+    self._setup_benchmark(
+        m=m, k=k, n=n, in_dtype="float8_e4m3fn", rhs_dtype="int4"
+    )
+    self.assertEqual(self.bm.get_total_bytes(), expected - (m + n) * 4)
+
+  @parameterized.named_parameters(
+      ("in_dtype_complex64", {"in_dtype": "complex64"}, "complex64"),
+      ("in_dtype_bool", {"in_dtype": "bool"}, "bool"),
+      ("out_dtype_bool", {"out_dtype": "bool"}, "bool"),
+      ("out_dtype_complex64", {"out_dtype": "complex64"}, "complex64"),
+      ("rhs_dtype_bool", {"rhs_dtype": "bool"}, "bool"),
+      ("rhs_dtype_complex64", {"rhs_dtype": "complex64"}, "complex64"),
+  )
+  def test_non_numeric_dtypes_are_rejected(self, kwargs, dtype):
+    """bool and complex64 dtypes have no bit width for get_total_bytes()."""
+    with self.assertRaisesRegex(ValueError, f"Unsupported dtype '{dtype}'"):
+      matmul.GemmParams(**kwargs)
+
+  @parameterized.named_parameters(
+      ("uint8", "uint8", 1, 127),
+      ("int8", "int8", -127, 127),
+  )
+  def test_integer_operands_are_nonzero_and_bounded(
+      self, in_dtype, min_value, max_value
+  ):
+    """Integer operands span ±[1, 127] ([1, 127] when unsigned), never 0."""
+    self._setup_benchmark(
+        m=64, k=128, n=64, in_dtype=in_dtype, out_dtype="int32"
+    )
+    a, b, _, _ = self.bm.generate_inputs()
+    for operand in (a, b):
+      values = np.asarray(operand).astype(np.int32)
+      self.assertTrue(np.all(values != 0))
+      self.assertEqual(values.min(), min_value)
+      self.assertEqual(values.max(), max_value)
+
+  def test_run_op_int8_adds_float_c_without_truncation(self):
+    """An int8 GEMM with a bfloat16 output adds a float C without truncation."""
+    self._setup_benchmark(
+        m=4, k=4, n=4, in_dtype="int8", out_dtype="bfloat16", beta=1.0
+    )
+    a = jnp.ones((4, 4), dtype=jnp.int8)
+    b = jnp.ones((4, 4), dtype=jnp.int8)
+    c = jnp.full((4, 4), 0.5, dtype=jnp.bfloat16)
+    out = self.bm.run_op(a, b, None, None, c)
+    # 4 + 0.5; truncating C to an integer accumulator would give 4.0.
+    np.testing.assert_allclose(
+        np.asarray(out).astype(np.float32),
+        np.full((4, 4), 4.5, dtype=np.float32),
+        rtol=0.0,
+        atol=0.0,
+    )
+
+  def test_run_op_rescales_product_before_adding_c(self):
+    """SF0 * SF1 rescales alpha * A @ B but not the unquantized C."""
+    self._setup_benchmark(
+        m=32,
+        k=64,
+        n=16,
+        in_dtype="float8_e4m3fn",
+        out_dtype="float32",
+        beta=1.0,
+        use_scaling_factors=True,
+    )
+    a, b, sf0, sf1, c = self.bm.generate_inputs()
+    out = self.bm.run_op(a, b, sf0, sf1, c)
+    product = np.asarray(a).astype(np.float32) @ np.asarray(b).astype(
+        np.float32
+    )
+    expected = product * (np.asarray(sf0) * np.asarray(sf1)) + np.asarray(c)
+    np.testing.assert_allclose(np.asarray(out), expected, rtol=1e-5, atol=1e-4)
+
+  @parameterized.named_parameters(
+      ("float64", "float64", np.float64),
+      ("int64", "int64", np.int64),
+  )
+  def test_run_op_64_bit_accumulates_in_64_bit(self, dtype, np_dtype):
+    """int64 and float64 GEMMs accumulate in 64 bits under x64."""
+    with jax.enable_x64(True):
+      self._setup_benchmark(m=16, k=32, n=8, in_dtype=dtype, out_dtype=dtype)
+      a, b, _, _ = self.bm.generate_inputs()
+      out = self.bm.run_op(a, b)
+      self.assertEqual(out.dtype, np_dtype)
+      expected = np.asarray(a).astype(np_dtype) @ np.asarray(b).astype(np_dtype)
+      np.testing.assert_allclose(
+          np.asarray(out), expected, rtol=1e-12, atol=1e-12
+      )
 
   def test_run_orchestration_roofline_metrics(self):
     """Verifies end-to-end run emits compute roofline metrics."""
