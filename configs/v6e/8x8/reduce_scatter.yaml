@@ -1,0 +1,13 @@
+benchmark:
+  name: reduce_scatter
+  xprof_timing: true
+  xprof_device_timing_aggregation: global_slowest_per_step
+  params:
+    warmup_tries: 2
+    num_runs: 5
+    dtype: bfloat16
+    mesh_shape: 8x8
+    sharding_strategy: 8x8
+    device_placement: id_sorted
+  sweep:
+    matrix_dim: [131072, 262144, 524288]

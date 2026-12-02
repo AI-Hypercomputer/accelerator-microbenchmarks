@@ -918,6 +918,7 @@ benchmark:
         "all_gather.yaml",
         "all_reduce.yaml",
         "all_to_all.yaml",
+        "reduce_scatter.yaml",
     )
     suites = (
         (

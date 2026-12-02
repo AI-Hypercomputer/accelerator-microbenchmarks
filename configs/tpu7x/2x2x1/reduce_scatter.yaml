@@ -8,4 +8,4 @@ benchmark:
     mesh_shape: 2x2x2
   sweep:
     sharding_strategy: ["2x2x1", "2x2x2"]
-    matrix_dim: [65536, 131072, 262144]
+    matrix_dim: [131072, 262144, 524288]

@@ -565,7 +565,7 @@ class WorkloadSubmitterTest(parameterized.TestCase):
     resolved = workload_submitter.resolve_config_files(
         accelerator="v6e", config_dir="configs/v6e/4x4", topologies=["4x4"]
     )
-    self.assertLen(resolved, 3)
+    self.assertLen(resolved, 4)
     self.assertEmpty(
         workload_submitter.resolve_config_files(
             accelerator="v6e", config_dir="configs/v6e/4x4", topologies=["2x2"]
