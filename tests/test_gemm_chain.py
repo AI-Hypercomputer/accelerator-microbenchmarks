@@ -4,6 +4,7 @@ import contextlib
 import csv
 import dataclasses
 import json
+import math
 import os
 import tempfile
 from unittest import mock
@@ -676,6 +677,14 @@ class GemmChainedBenchmarkTest(parameterized.TestCase):
     )
 
     res = bm.run()
+    latency_s = res.metrics["wall_clock_p50_ms"] / 1000.0
+    self.assertTrue(
+        math.isclose(
+            res.metrics["wall_clock_hbm_bandwidth_per_device_gb_s"],
+            bm.get_total_bytes() / latency_s / 1e9,
+            rel_tol=1e-9,
+        )
+    )
     with tempfile.TemporaryDirectory() as tmpdir:
       report.report_results([res], output_dir=tmpdir, print_table=True)
       with open(os.path.join(tmpdir, "detailed.json"), "r") as f:
@@ -697,6 +706,14 @@ class GemmChainedBenchmarkTest(parameterized.TestCase):
       self.assertEqual(csv_rows[0]["global_checksum_match"], "True")
       self.assertEqual(csv_rows[0]["diverging_devices"], "[]")
       self.assertTrue(csv_rows[0]["device_checksums"].startswith("[{"))
+      for key in (
+          "peak_tflops_per_device",
+          "wall_clock_compute_utilization_pct",
+          "wall_clock_hbm_bandwidth_per_device_gb_s",
+          "wall_clock_hbm_utilization_pct",
+      ):
+        self.assertIn(key, detailed[0]["metrics"])
+        self.assertIn(key, csv_rows[0])
 
 
 class GemmPulseBenchmarkTest(parameterized.TestCase):

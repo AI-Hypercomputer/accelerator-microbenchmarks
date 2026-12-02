@@ -1,9 +1,11 @@
 """Unit tests for roofline.py."""
 
 import dataclasses
+import math
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 from accelerator_microbenchmarks.core import base
 from accelerator_microbenchmarks.core import constants
 from accelerator_microbenchmarks.core import roofline
@@ -15,7 +17,7 @@ class DummyConfig(base.BaseBenchmarkParams):
   dtype: str = "bfloat16"
 
 
-class RooflineTest(absltest.TestCase):
+class RooflineTest(parameterized.TestCase):
   """Unit tests for roofline.py."""
 
   def setUp(self):
@@ -68,7 +70,20 @@ class RooflineTest(absltest.TestCase):
     self.assertAlmostEqual(
         result["wall_clock_compute_roofline_efficiency_pct"], 25000.0
     )
+    self.assertEqual(result["peak_tflops_per_device"], 100.0)
     self.assertEqual(result["peak_hbm_bw_per_device_gb_s"], 200.0)
+    self.assertAlmostEqual(result["wall_clock_compute_utilization_pct"], 50.0)
+    self.assertAlmostEqual(
+        result["wall_clock_hbm_bandwidth_per_device_gb_s"], 50000.0
+    )
+    self.assertAlmostEqual(result["wall_clock_hbm_utilization_pct"], 25000.0)
+    self.assertAlmostEqual(
+        result["wall_clock_compute_roofline_efficiency_pct"],
+        max(
+            result["wall_clock_compute_utilization_pct"],
+            result["wall_clock_hbm_utilization_pct"],
+        ),
+    )
     self.assertNotIn("wall_clock_memory_roofline_efficiency_pct", result)
 
   def test_apply_roofline_analysis_memory_hbm_mode(self):
@@ -97,7 +112,7 @@ class RooflineTest(absltest.TestCase):
     self.assertNotIn("wall_clock_compute_roofline_efficiency_pct", result)
 
   def test_apply_roofline_analysis_zero_tflops_yields_zero_efficiency(self):
-    """Test that actual_tflops=0.0 yields wall_clock_compute_roofline_efficiency_pct=0.0."""
+    """Test that zero throughput yields zero efficiency and utilizations."""
     self.mock_benchmark.roofline_mode = constants.RooflineMode.COMPUTE
     metrics = {"wall_clock_tflops_per_device": 0.0}
     mock_hw = mock.MagicMock(spec=system.HardwareSpec)
@@ -110,8 +125,11 @@ class RooflineTest(absltest.TestCase):
     self.mock_benchmark.hardware_spec = mock_hw
 
     result = roofline.apply_roofline_analysis(self.mock_benchmark, metrics)
-    self.assertIn("wall_clock_compute_roofline_efficiency_pct", result)
+    self.assertEqual(result["peak_tflops_per_device"], 100.0)
     self.assertEqual(result["wall_clock_compute_roofline_efficiency_pct"], 0.0)
+    self.assertEqual(result["wall_clock_compute_utilization_pct"], 0.0)
+    self.assertEqual(result["wall_clock_hbm_bandwidth_per_device_gb_s"], 0.0)
+    self.assertEqual(result["wall_clock_hbm_utilization_pct"], 0.0)
 
   def test_apply_roofline_analysis_flat_peak_bandwidth_invariant_to_size(self):
     """Test roofline analysis yields constant flat peak bandwidth across transfer sizes."""
@@ -354,6 +372,8 @@ class RooflineTest(absltest.TestCase):
       res = roofline.apply_roofline_analysis(self.mock_benchmark, metrics)
 
     self.assertIn("roofline_tflops_limit_per_device", res)
+    self.assertEqual(res["peak_tflops_per_device"], 1000.0)
+    self.assertAlmostEqual(res["wall_clock_compute_utilization_pct"], 10.0)
     self.assertTrue(
         any("Falling back to canonical" in log for log in log_output.output)
     )
@@ -511,6 +531,83 @@ class RooflineTest(absltest.TestCase):
         metrics = {"wall_clock_bandwidth_per_host_gb_s": 64.0}
         res = roofline.apply_roofline_analysis(self.mock_benchmark, metrics)
         self.assertEqual(res, {"wall_clock_bandwidth_per_host_gb_s": 64.0})
+
+  @parameterized.named_parameters(
+      (
+          "memory_bound",
+          float(2 * 1 * 4096 * 4096),
+          float((1 * 4096 + 4096 * 4096 + 1 * 4096) * 2),
+          2.0e-5,
+          5.0e-6,
+          "hbm_utilization_pct",
+          "compute_utilization_pct",
+      ),
+      (
+          "compute_bound",
+          float(2 * 4096 * 4096 * 4096),
+          float(3 * 4096 * 4096 * 2),
+          2.0e-4,
+          1.0e-4,
+          "compute_utilization_pct",
+          "hbm_utilization_pct",
+      ),
+  )
+  def test_apply_roofline_analysis_compute_identity(
+      self,
+      flops,
+      bytes_moved,
+      wall_clock_s,
+      xprof_s,
+      binding_metric,
+      non_binding_metric,
+  ):
+    """Verifies efficiency == max(compute_util, hbm_util) without clamping."""
+    self.mock_benchmark.roofline_mode = constants.RooflineMode.COMPUTE
+    self.mock_benchmark.get_compute_dtype.return_value = "bfloat16"
+    self.mock_benchmark.get_arithmetic_intensity.return_value = (
+        flops / bytes_moved
+    )
+    hw_spec = system.TPU7X_HARDWARE_SPEC
+    self.mock_benchmark.hardware_spec = hw_spec
+    expected_peak_tflops = hw_spec.tflops.peak_tflops_per_device["bfloat16"]
+    expected_peak_bw = hw_spec.peak_hbm_bandwidth_per_device
+
+    # xprof latency is chosen below the hardware ceiling so the binding
+    # utilization exceeds 100% and verifies values are never clamped.
+    latencies_s = {
+        constants.TimingDomain.WALL_CLOCK: wall_clock_s,
+        constants.TimingDomain.XPROF: xprof_s,
+    }
+    metrics = {
+        f"{domain}_tflops_per_device": (flops / latency_s) / 1e12
+        for domain, latency_s in latencies_s.items()
+    }
+
+    result = roofline.apply_roofline_analysis(self.mock_benchmark, metrics)
+    self.assertEqual(result["peak_tflops_per_device"], expected_peak_tflops)
+
+    for domain, latency_s in latencies_s.items():
+      hbm_bw = result[f"{domain}_hbm_bandwidth_per_device_gb_s"]
+      compute_util = result[f"{domain}_compute_utilization_pct"]
+      hbm_util = result[f"{domain}_hbm_utilization_pct"]
+      efficiency = result[f"{domain}_compute_roofline_efficiency_pct"]
+      expected_hbm_bw = (bytes_moved / latency_s) / 1e9
+      expected_compute_util = (
+          ((flops / latency_s) / 1e12) / expected_peak_tflops * 100.0
+      )
+      expected_hbm_util = expected_hbm_bw / expected_peak_bw * 100.0
+      self.assertTrue(math.isclose(hbm_bw, expected_hbm_bw, rel_tol=1e-9))
+      self.assertTrue(
+          math.isclose(compute_util, expected_compute_util, rel_tol=1e-9)
+      )
+      self.assertTrue(math.isclose(hbm_util, expected_hbm_util, rel_tol=1e-9))
+      self.assertEqual(efficiency, max(compute_util, hbm_util))
+      self.assertGreater(
+          result[f"{domain}_{binding_metric}"],
+          result[f"{domain}_{non_binding_metric}"],
+      )
+
+    self.assertGreater(result[f"xprof_{binding_metric}"], 100.0)
 
 
 if __name__ == "__main__":

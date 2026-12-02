@@ -22,12 +22,20 @@ def apply_roofline_analysis(
     identical at the per-device and per-chip levels:
       `(actual_per_device / limit_per_device) == (actual_per_chip /
       limit_per_chip)`
-    Therefore, `<domain>_compute_roofline_efficiency_pct` and
+    Therefore, `<domain>_compute_roofline_efficiency_pct`,
+    `<domain>_compute_utilization_pct`, `<domain>_hbm_utilization_pct` and
     `<domain>_memory_roofline_efficiency_pct` apply invariantly to both scopes.
     `<domain>_ici_roofline_efficiency_pct` is defined per chip only, since ICI
     collectives report exclusively `*_bandwidth_per_chip_gb_s`.
     `<domain>_roofline_efficiency_pct` (HOST_DEVICE_LINK) is computed at the
     measured `config.scope` only, never from derived smaller-scope shares.
+
+  Note on COMPUTE mode utilizations:
+    `<domain>_compute_roofline_efficiency_pct` is the larger of the compute
+    utilization and the HBM utilization, which are also reported separately.
+    The HBM bandwidth is derived as `tflops * 1000 / intensity`, i.e. the
+    benchmark's modeled bytes over latency. Values above 100% are never
+    clamped.
 
   Args:
     benchmark_instance: The benchmark instance being analyzed.
@@ -95,17 +103,27 @@ def apply_roofline_analysis(
       bw = hw_spec.peak_hbm_bandwidth_per_device
       roofline_tflops = min(peak_tflops, (intensity * bw) / 1000.0)
       metrics["roofline_tflops_limit_per_device"] = roofline_tflops
+      metrics["peak_tflops_per_device"] = peak_tflops
       metrics["peak_hbm_bw_per_device_gb_s"] = bw
       for prefix in constants.TimingDomain:
         actual_tflops = metrics.get(f"{prefix}_tflops_per_device")
-        if (
-            actual_tflops is not None
-            and actual_tflops >= 0
-            and roofline_tflops > 0
-        ):
-          metrics[f"{prefix}_compute_roofline_efficiency_pct"] = (
-              actual_tflops / roofline_tflops
-          ) * 100.0
+        if actual_tflops is not None and actual_tflops >= 0:
+          compute_util = None
+          hbm_util = None
+          if peak_tflops > 0:
+            compute_util = (actual_tflops / peak_tflops) * 100.0
+            metrics[f"{prefix}_compute_utilization_pct"] = compute_util
+          if intensity > 0:
+            # The benchmark's modeled bytes over the TFLOPS' latency.
+            hbm_bw = (actual_tflops * 1000.0) / intensity
+            metrics[f"{prefix}_hbm_bandwidth_per_device_gb_s"] = hbm_bw
+            if bw > 0:
+              hbm_util = (hbm_bw / bw) * 100.0
+              metrics[f"{prefix}_hbm_utilization_pct"] = hbm_util
+          if compute_util is not None and hbm_util is not None:
+            metrics[f"{prefix}_compute_roofline_efficiency_pct"] = max(
+                compute_util, hbm_util
+            )
     return metrics
 
   if mode == constants.RooflineMode.NETWORK_ICI:

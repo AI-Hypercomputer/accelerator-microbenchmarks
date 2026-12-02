@@ -1,11 +1,17 @@
 """Unit tests for matlmul.py."""
 
+import csv
+import json
+import math
+import os
+import tempfile
 from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
 from accelerator_microbenchmarks.benchmarks import matmul
 from accelerator_microbenchmarks.core import base
+from accelerator_microbenchmarks.core import constants
 from accelerator_microbenchmarks.core import platform
 from accelerator_microbenchmarks.core import registry
 from accelerator_microbenchmarks.core import report
@@ -621,14 +627,108 @@ class GeneralizedGemmBenchmarkTest(parameterized.TestCase):
         mesh=self.mock_mesh,
     )
     result = bm.run()
+    self.assertIn("peak_tflops_per_device", result.metrics)
     self.assertIn("roofline_tflops_limit_per_device", result.metrics)
     self.assertIn("peak_hbm_bw_per_device_gb_s", result.metrics)
     self.assertIn("wall_clock_compute_roofline_efficiency_pct", result.metrics)
+    self.assertIn("wall_clock_compute_utilization_pct", result.metrics)
+    self.assertIn("wall_clock_hbm_bandwidth_per_device_gb_s", result.metrics)
+    self.assertIn("wall_clock_hbm_utilization_pct", result.metrics)
     self.assertGreater(result.metrics["roofline_tflops_limit_per_device"], 0.0)
     self.assertGreater(result.metrics["peak_hbm_bw_per_device_gb_s"], 0.0)
     self.assertGreaterEqual(
         result.metrics["wall_clock_compute_roofline_efficiency_pct"], 0.0
     )
+
+  @parameterized.named_parameters(
+      (
+          "gemm",
+          matmul.GeneralizedGemmBenchmark,
+          matmul.GemmParams(m=64, k=64, n=64, in_dtype="bfloat16"),
+      ),
+      (
+          "gemm_throttling",
+          matmul.GemmThrottlingBenchmark,
+          matmul.GemmThrottlingParams(
+              m=64, k=64, n=64, in_dtype="bfloat16", min_duration_s=0.01
+          ),
+      ),
+  )
+  def test_roofline_utilization_columns_in_report_files(
+      self, benchmark_cls, cfg
+  ):
+    """Verifies utilization formulas and CSV/JSON export for GEMM benchmarks."""
+    hw_spec = system.TPU7X_HARDWARE_SPEC
+    bm = benchmark_cls(config=cfg, hardware_spec=hw_spec, mesh=self.mock_mesh)
+    metrics = bm.calculate_metrics([2.0, 2.0, 2.0])
+    metrics["xprof_p50_ms"] = 1.5
+    metrics.update(
+        bm.calculate_throughput_metrics(
+            latency_ms=1.5, prefix=constants.TimingDomain.XPROF
+        )
+    )
+    metrics = bm.derive_chip_metrics(metrics)
+    metrics = bm.apply_roofline_analysis(metrics)
+
+    for domain, latency_ms in (
+        (constants.TimingDomain.WALL_CLOCK, 2.0),
+        (constants.TimingDomain.XPROF, 1.5),
+    ):
+      expected_bw = bm.get_total_bytes() / (latency_ms / 1000.0) / 1e9
+      self.assertTrue(
+          math.isclose(
+              metrics[f"{domain}_hbm_bandwidth_per_device_gb_s"],
+              expected_bw,
+              rel_tol=1e-9,
+          )
+      )
+      self.assertEqual(
+          metrics[f"{domain}_compute_roofline_efficiency_pct"],
+          max(
+              metrics[f"{domain}_compute_utilization_pct"],
+              metrics[f"{domain}_hbm_utilization_pct"],
+          ),
+      )
+
+    result = base.BenchmarkResult(
+        metadata=base.BenchmarkMetadata(
+            benchmark_name=bm.name,
+            test_name=f"{bm.name}_test",
+            start_time="2026-11-30T00:00:00",
+            end_time="2026-11-30T00:01:00",
+            params={"m": 64, "k": 64, "n": 64},
+            platform_info=test_report_utils.DEFAULT_TEST_PLATFORM_INFO,
+            hardware_spec=hw_spec,
+        ),
+        metrics=metrics,
+        timings=base.BenchmarkTimings(
+            wall_clock=base.WallClockTimings(durations_ms=[2.0, 2.0, 2.0]),
+            xprof=base.XprofTimings(durations_ms=[1.5]),
+        ),
+    )
+
+    expected_keys = (
+        "peak_tflops_per_device",
+        "wall_clock_compute_utilization_pct",
+        "wall_clock_hbm_bandwidth_per_device_gb_s",
+        "wall_clock_hbm_utilization_pct",
+        "xprof_compute_utilization_pct",
+        "xprof_hbm_bandwidth_per_device_gb_s",
+        "xprof_hbm_utilization_pct",
+    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+      report.save_output([result], output_dir=tmpdir)
+      with open(os.path.join(tmpdir, "summary.csv"), "r") as f:
+        csv_rows = list(csv.DictReader(f))
+      with open(os.path.join(tmpdir, "detailed.json"), "r") as f:
+        detailed = json.load(f)
+      self.assertLen(csv_rows, 1)
+      self.assertLen(detailed, 1)
+      for key in expected_keys:
+        self.assertIn(key, csv_rows[0])
+        self.assertNotEqual(csv_rows[0][key], "")
+        self.assertIn(key, detailed[0]["metrics"])
+        self.assertIsNotNone(detailed[0]["metrics"][key])
 
 
 class GemmRhsDtypeTest(parameterized.TestCase):

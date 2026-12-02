@@ -71,8 +71,11 @@ class RooflineMode(str, enum.Enum):
     NONE: No roofline analysis performed; metrics are returned in original form.
     COMPUTE: Compute-bound roofline analysis modeling arithmetic intensity and
       theoretical peak compute (TFLOPS) ceiling. Emits
-      `roofline_tflops_limit_per_device`, `peak_hbm_bw_per_device_gb_s`, and
-      `<domain>_compute_roofline_efficiency_pct`.
+      `roofline_tflops_limit_per_device`, `peak_tflops_per_device`,
+      `peak_hbm_bw_per_device_gb_s`, `<domain>_compute_roofline_efficiency_pct`,
+      `<domain>_compute_utilization_pct`,
+      `<domain>_hbm_bandwidth_per_device_gb_s` and
+      `<domain>_hbm_utilization_pct`.
     MEMORY_HBM: Memory-bound roofline analysis evaluating HBM bandwidth against
       theoretical peak hardware bandwidth. Emits `peak_hbm_bw_per_device_gb_s`
       and `<domain>_memory_roofline_efficiency_pct`. Note that smaller transfer
