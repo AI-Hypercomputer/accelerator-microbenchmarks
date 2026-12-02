@@ -42,7 +42,7 @@ multi-host and multi-slice topologies:
 | **Memory (HBM)** | **HBM Memory Bandwidth** | High Bandwidth Memory STREAM operations (Copy, Scale, Add, Triad, Read-Only, Write-Only) | • Memory Bandwidth (**GB/s**)<br>• Memory Roofline Efficiency (**%**)<br>• Memory Access Latency (**ms**) |
 | **Host I/O (PCIe)** | **Host-to-Device (H2D)**<br>**Device-to-Host (D2H)** | Host CPU memory to/from accelerator HBM data transfers | • PCIe Transfer Bandwidth (**GB/s**)<br>• Host Link Roofline Efficiency (**%**)<br>• Transfer Latency (**ms**) |
 | **Interconnect (ICI)** | **Device-to-Device (D2D)** | Data transfers between each device pair, over ICI (different chips) or die-to-die (same chip) | • D2D Link Bandwidth (**GB/s**)<br>• Pairwise N × N Device Bandwidth Matrix<br>• Transfer Latency (**ms**) |
-| **Collectives (ICI)** | **All-Gather**<br>**All-Reduce**<br>**All-to-All** | Distributed intra-slice collective communication across multi-chip ICI topologies | • Collective Bus Bandwidth (**GB/s**)<br>• ICI Roofline Efficiency (**%**, `all_to_all`)<br>• Collective Step Latency (**ms**) |
+| **Collectives (ICI)** | **All-Gather**<br>**All-Reduce**<br>**All-to-All**<br>**Reduce-Scatter** | Distributed intra-slice collective communication across multi-chip ICI topologies | • Collective Bus Bandwidth (**GB/s**)<br>• ICI Roofline Efficiency (**%**, `all_to_all`)<br>• Collective Step Latency (**ms**) |
 | **Multi-Slice Collectives (DCN)** | **DCN All-Reduce**<br>**DCN All-to-All** | Cross-slice collective communication over Data Center Network (DCN) | • Host DCN Bus Bandwidth (**Gbit/s**)<br>• Collective Step Latency (**ms**) |
 
 ---
@@ -493,11 +493,11 @@ specifications, default values, and metric formulas in
 | **Memory (HBM)** | HBM Memory Bandwidth | [`hbm`](docs/BENCHMARKS.md#22-hbm-memory-bandwidth-hbm) | **Single-Host Only** |
 | **Host I/O (PCIe)** | Host-to-Device (H2D)<br>Device-to-Host (D2H) | [`host_to_device`](docs/BENCHMARKS.md#23-host-io-bandwidth-host_to_device-device_to_host)<br>[`device_to_host`](docs/BENCHMARKS.md#23-host-io-bandwidth-host_to_device-device_to_host) | **Single-Host Only** |
 | **Interconnect (ICI)** | Device-to-Device (D2D) | [`device_to_device`](docs/BENCHMARKS.md#24-inter-chip-interconnect-device_to_device) | **Single-Host & Multi-Host** |
-| **Collectives (ICI)** | All-Gather<br>All-Reduce<br>All-to-All | [`all_gather`](docs/BENCHMARKS.md#25-collective-communications-all_reduce-all_gather-all_to_all)<br>[`all_reduce`](docs/BENCHMARKS.md#25-collective-communications-all_reduce-all_gather-all_to_all)<br>[`all_to_all`](docs/BENCHMARKS.md#25-collective-communications-all_reduce-all_gather-all_to_all) | **Single-Host & Multi-Host** |
+| **Collectives (ICI)** | All-Gather<br>All-Reduce<br>All-to-All<br>Reduce-Scatter | [`all_gather`](docs/BENCHMARKS.md#25-collective-communications-all_reduce-all_gather-all_to_all-reduce_scatter)<br>[`all_reduce`](docs/BENCHMARKS.md#25-collective-communications-all_reduce-all_gather-all_to_all-reduce_scatter)<br>[`all_to_all`](docs/BENCHMARKS.md#25-collective-communications-all_reduce-all_gather-all_to_all-reduce_scatter)<br>[`reduce_scatter`](docs/BENCHMARKS.md#25-collective-communications-all_reduce-all_gather-all_to_all-reduce_scatter) | **Single-Host & Multi-Host** |
 | **Multi-Slice Collectives (DCN)** | DCN All-Reduce<br>DCN All-to-All | [`dcn_all_reduce`](docs/BENCHMARKS.md#26-multi-slice-dcn-collectives-dcn_all_reduce-dcn_all_to_all)<br>[`dcn_all_to_all`](docs/BENCHMARKS.md#26-multi-slice-dcn-collectives-dcn_all_reduce-dcn_all_to_all) | **Multi-Slice (DCN)** |
 
 For experimental benchmarks (including thermal soaking/pulsing, chained
-determinism, and quantized GEMM benchmarks, Reduce-Scatter, 2D
+determinism, and quantized GEMM benchmarks, 2D
 activation/normalization ops, RoPE, quantization kernels, `simple_add`,
 FlashAttention, and MoE Transformer layers), see
 **[Experimental Benchmarks in `docs/BENCHMARKS.md`](docs/BENCHMARKS.md#3-experimental-benchmarks)**.

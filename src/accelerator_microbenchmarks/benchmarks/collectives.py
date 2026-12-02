@@ -1159,9 +1159,9 @@ class DcnAllToAllBenchmark(
   Config = DcnCollectivesParams
 
 
-@registry.benchmark_registry.register("reduce_scatter", is_experimental=True)
+@registry.benchmark_registry.register("reduce_scatter")
 class ReduceScatterBenchmark(IciCollectiveBenchmark[ReduceScatterParams]):
-  """[EXPERIMENTAL] Benchmarks the latency and bandwidth of jax.lax.psum_scatter across devices.
+  """Benchmarks the latency and bandwidth of jax.lax.psum_scatter across devices.
 
   Each device reduces its replicated `(matrix_dim, 8, 128)` input across the
   replica group and keeps one `(matrix_dim / R, 8, 128)` chunk of the result,
