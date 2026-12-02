@@ -17,7 +17,7 @@ dependencies = [
     "protobuf",
     "pyyaml",
     "simple_parsing",
-    "tpu-sync-jax==0.0.1.dev20261022073132",
+    "tpu-sync-jax==0.1.1",
 ]
 
 [project.scripts]
