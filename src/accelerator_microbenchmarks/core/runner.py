@@ -3,6 +3,7 @@
 import dataclasses
 import gc
 import json
+import logging
 import os
 import traceback
 from typing import Any, List, Optional
@@ -30,7 +31,10 @@ def get_op_flags_and_env(
     generation: str | None = None,
 ) -> tuple[list[str], dict[str, str]]:
   """Resolves op_flags.yaml for benchmark configs and returns (flags_list, env_dict)."""
-  benchmark_sets = set([conf["name"] for conf in benchmark_configs])
+  benchmark_sets = {
+      registry.benchmark_registry.resolve_name(conf["name"])
+      for conf in benchmark_configs
+  }
   if not benchmark_sets:
     raise ValueError("No benchmarks in config")
   if len(benchmark_sets) > 1:
@@ -42,6 +46,7 @@ def get_op_flags_and_env(
   flags_list: list[str] = []
   env_dict: dict[str, str] = {}
   op_flags = None
+  loaded_paths: list[str] = []
 
   if xla_flags_file_path is not None:
     if not os.path.exists(xla_flags_file_path):
@@ -56,6 +61,7 @@ def get_op_flags_and_env(
     if xla_flags_file_path and os.path.exists(xla_flags_file_path):
       with open(xla_flags_file_path, "r") as f:
         op_flags = yaml.safe_load(f)
+      loaded_paths.append(xla_flags_file_path)
     else:
       print(
           f"Warning: op_flags.yaml not found at '{xla_flags_file_path}'. "
@@ -106,6 +112,13 @@ def get_op_flags_and_env(
       )
     flags_list = [str(flag) for flag in raw_flags or []]
     env_dict = {str(k): str(v) for k, v in (raw_env or {}).items()}
+  else:
+    logging.warning(
+        "No op_flags entry found for benchmark '%s' in %s; running without"
+        " op-specific LIBTPU_INIT_ARGS or env overrides.",
+        benchmark_name,
+        ", ".join(f"'{p}'" for p in loaded_paths),
+    )
 
   return flags_list, env_dict
 

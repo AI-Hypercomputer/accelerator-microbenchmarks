@@ -8,8 +8,10 @@ from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
+from accelerator_microbenchmarks.benchmarks import benchmark_loader
 from accelerator_microbenchmarks.core import base
 from accelerator_microbenchmarks.core import platform
+from accelerator_microbenchmarks.core import registry
 from accelerator_microbenchmarks.core import runner
 from accelerator_microbenchmarks.core import system
 import yaml
@@ -117,6 +119,67 @@ class TestRunner(parameterized.TestCase):
             [{"name": op_name}], xla_flags_file_path=flags_path
         )
         self.assertNotEmpty(flags)
+
+  def test_op_flags_yaml_keys_match_benchmark_registry(self):
+    """Verifies op_flags.yaml keys match registered benchmarks."""
+    benchmark_loader.load_all_benchmarks()
+    repo_root = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
+    flags_path = os.path.join(
+        repo_root, "src/accelerator_microbenchmarks/op_flags.yaml"
+    )
+    with open(flags_path, "r", encoding="utf-8") as f:
+      op_flags = yaml.safe_load(f)
+    self.assertIsInstance(op_flags, dict)
+
+    reg = registry.benchmark_registry
+    primary = set(reg.list_benchmark_names(include_experimental=True))
+    stable = set(reg.list_benchmark_names(include_experimental=False))
+    aliases = (
+        set(
+            reg.list_benchmark_names(
+                include_experimental=True, include_aliases=True
+            )
+        )
+        - primary
+    )
+
+    stale_keys = sorted(set(op_flags) - primary)
+    self.assertEmpty(
+        stale_keys, f"op_flags.yaml has unregistered/alias keys: {stale_keys}"
+    )
+    missing_stable = sorted(stable - set(op_flags))
+    self.assertEmpty(
+        missing_stable,
+        f"Stable benchmarks missing from op_flags.yaml: {missing_stable}",
+    )
+
+    for alias in sorted(aliases):
+      canonical = reg.resolve_name(alias)
+      if canonical in op_flags:
+        with self.subTest(alias=alias, canonical=canonical):
+          with self.assertNoLogs(level="WARNING"):
+            alias_res = runner.get_op_flags_and_env([{"name": alias}], None)
+            canon_res = runner.get_op_flags_and_env([{"name": canonical}], None)
+          self.assertNotEmpty(alias_res[0])
+          self.assertEqual(alias_res, canon_res)
+
+  @parameterized.named_parameters(
+      ("unknown_op", "unknown_op", "unknown_op"),
+      ("missing_alias", "gemm_generalized", "gemm"),
+  )
+  def test_get_op_flags_and_env_warns_on_missing_benchmark(
+      self, benchmark_name, expected_name
+  ):
+    """Verifies missing op_flags entries log a warning."""
+    benchmark_loader.load_all_benchmarks()
+    with self.assertLogs(level="WARNING") as log_ctx:
+      result = runner.get_op_flags_and_env(
+          [{"name": benchmark_name}], self.flags_file_path
+      )
+    self.assertEqual(result, ([], {}))
+    logged = "\n".join(log_ctx.output)
+    self.assertIn(self.flags_file_path, logged)
+    self.assertIn(f"'{expected_name}'", logged)
 
   def test_set_xla_flags_host_to_device(self):
     """Verifies that this fix does not break the original google3 path."""

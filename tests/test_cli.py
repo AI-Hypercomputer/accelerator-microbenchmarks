@@ -984,6 +984,61 @@ benchmark:
         [c[0] for c in calls.mock_calls], ["reexec", "run_benchmarks"]
     )
 
+  @parameterized.named_parameters(
+      ("gemm_generalized", "gemm_generalized"),
+      ("hbm_bandwidth", "hbm_bandwidth"),
+  )
+  def test_benchmark_run_config_resolves_registered_aliases(self, alias_name):
+    """Verifies run-config resolves aliases in op_flags without warnings."""
+    fake_config = self.create_tempfile(
+        content=f"benchmark:\n  name: {alias_name}\n"
+    )
+    with (
+        mock.patch.dict(os.environ, {}, clear=True),
+        mock.patch.object(
+            runner, "get_op_flags_and_env", wraps=runner.get_op_flags_and_env
+        ) as mock_get_op_flags,
+        mock.patch.object(
+            runner, "run_benchmarks", autospec=True
+        ) as mock_run_benchmarks,
+        self.assertNoLogs(level="WARNING"),
+    ):
+      cli.run(["benchmark", "run-config", fake_config.full_path])
+
+    mock_get_op_flags.assert_called_once_with(
+        [{"name": alias_name}], xla_flags_file_path=None
+    )
+    mock_run_benchmarks.assert_called_once()
+    task_names = [
+        name for name, _ in mock_run_benchmarks.call_args.kwargs["tasks"]
+    ]
+    self.assertEqual(task_names, [alias_name])
+
+  def test_maybe_reexec_for_op_env_resolves_registered_alias(self):
+    """Verifies _maybe_reexec_for_op_env resolves aliases to canonical keys."""
+    cli.create_parser()  # Ensures all benchmarks and aliases are registered.
+    fake_flags = self.create_tempfile(
+        content="gemm:\n  flags: []\n  env:\n    TEST_OP_ENV: '1'\n"
+    )
+    with (
+        mock.patch.dict(os.environ, {}, clear=True),
+        mock.patch.object(os, "execvpe", autospec=True) as mock_execvpe,
+        self.assertNoLogs(level="WARNING"),
+    ):
+      cli._maybe_reexec_for_op_env(  # pylint: disable=protected-access
+          [{"name": "gemm_generalized"}],
+          xla_flags_file_path=fake_flags.full_path,
+      )
+
+    mock_execvpe.assert_called_once_with(
+        sys.orig_argv[0],
+        sys.orig_argv,
+        {
+            "TEST_OP_ENV": "1",
+            cli._REEXEC_SENTINEL: "1",  # pylint: disable=protected-access
+        },
+    )
+
   def test_benchmark_run_help_lists_tasks(self):
     """Verifies that `tpums benchmark run --help` lists supported benchmark tasks."""
     with mock.patch.object(sys, "stdout", new=io.StringIO()) as fake_out:

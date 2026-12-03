@@ -1,4 +1,4 @@
-gemm_flags: &gemm_flags
+gemm: &gemm_flags
   flags:
     - "--xla_tpu_enable_all_experimental_scheduler_features=true"
     - "--xla_tpu_accumulate_into_mrb=true"
@@ -79,12 +79,14 @@ dcn_all_to_all:
     - "--megascale_grpc_enable_xor_tracer=false"
     - "--megascale_grpc_enable_numa_aware_transmit=false"
 
-host_device: &host_device
+host_to_device: &host_device
   flags:
     - "--xla_tpu_dvfs_p_state=7"
   env:
     TPU_PREMAPPED_BUFFER_SIZE: "68719476736"
     TPU_PREMAPPED_BUFFER_TRANSFER_THRESHOLD_BYTES: "68719476736"
+
+device_to_host: *host_device
 
 device_to_device:
   flags:
@@ -99,11 +101,6 @@ hbm:
     - "--xla_tpu_enable_llo_profiling=true"
     - "--xla_jf_profile_cheap_ops=true"
 
-tokamax_splash_attention:
-  flags:
-    - "--xla_tpu_dvfs_p_state=7"
-
-gemm: *gemm_flags
 gemm_quantized: *gemm_flags
 gemm_throttling: *gemm_flags
 gemm_pulse: *gemm_flags
@@ -111,19 +108,4 @@ gemm_chained: *gemm_flags
 
 quantization: *gemm_flags
 quantize_transpose: *gemm_flags
-quantization_static_scaling: *gemm_flags
-transpose_quantization_static_scaling: *gemm_flags
-swiglu_fwd: *gemm_flags
-swiglu_bwd: *gemm_flags
-rmsnorm_fwd: *gemm_flags
-rmsnorm_bwd: *gemm_flags
-add: *gemm_flags
-
-inference_add: *gemm_flags
-inference_rmsnorm: *gemm_flags
-inference_silu_mul: *gemm_flags
-inference_sigmoid: *gemm_flags
-
-host_to_device: *host_device
-device_to_host: *host_device
 

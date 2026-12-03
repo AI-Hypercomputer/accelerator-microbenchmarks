@@ -52,6 +52,22 @@ class RegistryTest(absltest.TestCase):
         GemmGeneralizedBenchmark,
     )
 
+  def test_resolve_name(self):
+    """Verifies resolve_name maps aliases and passes unknown names through."""
+
+    @self.test_registry.register("gemm", aliases=["gemm_generalized"])
+    class GemmBenchmark:
+      pass
+
+    self.assertEqual(self.test_registry.resolve_name("gemm"), "gemm")
+    self.assertEqual(
+        self.test_registry.resolve_name("gemm_generalized"), "gemm"
+    )
+    self.assertEqual(
+        self.test_registry.resolve_name("unregistered"), "unregistered"
+    )
+    self.assertIs(self.test_registry.get_benchmark("gemm"), GemmBenchmark)
+
   def test_list_benchmark_names(self):
     """Verify that list_benchmark_names returns sorted registered benchmark names."""
     @self.test_registry.register("c_bm")

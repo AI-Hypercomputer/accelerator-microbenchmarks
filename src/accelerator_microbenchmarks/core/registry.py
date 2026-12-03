@@ -48,11 +48,23 @@ class BenchmarkRegistry:
 
     return wrapper
 
+  def resolve_name(self, name: str) -> str:
+    """Resolves a registered benchmark alias to its primary name.
+
+    Args:
+      name: Benchmark name or registered alias.
+
+    Returns:
+      The primary registered benchmark name if `name` is an alias, otherwise
+      `name` unchanged.
+    """
+    return self._aliases.get(name, name)
+
   def register_override(self, name: str, *, generation: str):
     """Registers `cls` as the implementation of `name` on `generation`."""
 
     def wrapper(cls: type[Any]) -> type[Any]:
-      primary = self._aliases.get(name, name)
+      primary = self.resolve_name(name)
       if primary not in self._benchmarks:
         raise KeyError(
             f"Cannot register override for unknown benchmark '{name}'."
@@ -86,7 +98,7 @@ class BenchmarkRegistry:
       self, name: str, *, generation: str, **defaults: Any
   ) -> None:
     """Registers generation-scoped default parameter overrides for `name`."""
-    primary = self._aliases.get(name, name)
+    primary = self.resolve_name(name)
     if primary not in self._benchmarks:
       raise KeyError(
           f"Cannot register param defaults for unknown benchmark '{name}'."
@@ -115,14 +127,14 @@ class BenchmarkRegistry:
     """Returns generation-scoped default parameter overrides for `name`."""
     if generation is None:
       return {}
-    primary = self._aliases.get(name, name)
+    primary = self.resolve_name(name)
     return dict(self._param_defaults.get((primary, str(generation)), {}))
 
   def get_benchmark(
       self, name: str, generation: str | None = None
   ) -> type[Any]:
     """Retrieve a benchmark class by name or alias."""
-    primary_name = self._aliases.get(name, name)
+    primary_name = self.resolve_name(name)
     if (
         generation is not None
         and (primary_name, str(generation)) in self._overrides
@@ -159,7 +171,7 @@ class BenchmarkRegistry:
 
   def is_experimental(self, name: str) -> bool:
     """Check if a benchmark (by name or alias) is experimental."""
-    primary_name = self._aliases.get(name, name)
+    primary_name = self.resolve_name(name)
     return primary_name in self._experimental
 
   def get_all(self) -> dict[str, type[Any]]:
