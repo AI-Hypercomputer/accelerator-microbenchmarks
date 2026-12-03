@@ -9,11 +9,13 @@ configs:
   - configs/v6e/4x4/all_gather.yaml
   - configs/v6e/4x4/all_reduce.yaml
   - configs/v6e/4x4/all_to_all.yaml
+  - configs/v6e/4x4/reduce_scatter.yaml
 
   # 2x2 Single-node Collectives (1 node, 4 chips)
   - configs/v6e/2x2/all_gather.yaml
   - configs/v6e/2x2/all_reduce.yaml
   - configs/v6e/2x2/all_to_all.yaml
+  - configs/v6e/2x2/reduce_scatter.yaml
 
   # 2x2 Single-node Microbenchmarks (1 node, 4 chips)
   - configs/v6e/2x2/gemm.yaml

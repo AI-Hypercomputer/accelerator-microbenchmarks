@@ -54,7 +54,7 @@ class SuiteRunnerTest(parameterized.TestCase):
     with self.assertLogs(level="INFO") as logs:
       results = suite_runner.run_pipeline(dry_run=True, suite_file=suite_file)
     self.assertIn(f"Accelerator      : {acc}", "\n".join(logs.output))
-    self.assertLen(results, 11)
+    self.assertLen(results, 13)
     for r in results:
       self.assertIn(f"{acc}/", r.config_rel_path)
     self.mock_creds.assert_called_once()

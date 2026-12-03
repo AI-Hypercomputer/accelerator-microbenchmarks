@@ -9,11 +9,13 @@ configs:
   - configs/tpu7x/4x4x4/all_gather.yaml
   - configs/tpu7x/4x4x4/all_reduce.yaml
   - configs/tpu7x/4x4x4/all_to_all.yaml
+  - configs/tpu7x/4x4x4/reduce_scatter.yaml
 
   # 2x2x1 Single-node Collectives (1 node, 4 chips)
   - configs/tpu7x/2x2x1/all_gather.yaml
   - configs/tpu7x/2x2x1/all_reduce.yaml
   - configs/tpu7x/2x2x1/all_to_all.yaml
+  - configs/tpu7x/2x2x1/reduce_scatter.yaml
 
   # 2x2x1 Single-node Microbenchmarks (1 node, 4 chips)
   - configs/tpu7x/2x2x1/gemm.yaml

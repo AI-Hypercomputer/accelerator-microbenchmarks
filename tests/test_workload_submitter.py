@@ -281,11 +281,11 @@ class WorkloadSubmitterTest(parameterized.TestCase):
       ("v6e", "v6e", "canonical_suite_v6e.yaml"),
   )
   def test_resolve_config_files_canonical_suites(self, acc, suite):
-    """Each canonical suite resolves to 11 configs of one accelerator."""
+    """Each canonical suite resolves to 13 configs of one accelerator."""
     resolved = workload_submitter.resolve_config_files(
         suite_file=f"automation/{suite}"
     )
-    self.assertLen(resolved, 11)
+    self.assertLen(resolved, 13)
     for p in resolved:
       self.assertIn(f"/configs/{acc}/", str(p))
     self.assertEqual(
@@ -308,9 +308,11 @@ class WorkloadSubmitterTest(parameterized.TestCase):
             "2x2x1/gemm.yaml",
             "2x2x1/hbm.yaml",
             "2x2x1/host_to_device.yaml",
+            "2x2x1/reduce_scatter.yaml",
             "4x4x4/all_gather.yaml",
             "4x4x4/all_reduce.yaml",
             "4x4x4/all_to_all.yaml",
+            "4x4x4/reduce_scatter.yaml",
         ],
     )
 
