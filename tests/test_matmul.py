@@ -1,6 +1,8 @@
 """Unit tests for matlmul.py."""
 
+import argparse
 import csv
+import functools
 import json
 import math
 import os
@@ -9,6 +11,7 @@ from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
+from accelerator_microbenchmarks import cli
 from accelerator_microbenchmarks.benchmarks import matmul
 from accelerator_microbenchmarks.core import base
 from accelerator_microbenchmarks.core import constants
@@ -16,8 +19,10 @@ from accelerator_microbenchmarks.core import platform
 from accelerator_microbenchmarks.core import registry
 from accelerator_microbenchmarks.core import report
 from accelerator_microbenchmarks.core import system
+from accelerator_microbenchmarks.kernels import quantized_matmul
 from accelerator_microbenchmarks.tests import test_report_utils
 import jax
+from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 import numpy as np
 
@@ -915,6 +920,16 @@ class QuantizedGemmBenchmarkTest(parameterized.TestCase):
     )
     self._platform_patcher.start()
     self.addCleanup(self._platform_patcher.stop)
+    self.enter_context(
+        mock.patch.object(
+            pltpu,
+            "get_tpu_info",
+            autospec=True,
+            return_value=pltpu.get_tpu_info_for_chip(
+                pltpu.ChipVersion.TPU_7X, 1
+            ),
+        )
+    )
     self.mock_mesh = jax.sharding.Mesh(
         np.array(jax.devices()), axis_names=("device",)
     )
@@ -1285,7 +1300,273 @@ class QuantizedGemmBenchmarkTest(parameterized.TestCase):
   def test_schema_coverage(self):
     """Tests that benchmark output matches the report schema."""
     self._setup_benchmark()
-    test_report_utils.assert_schema_matches_output(self, self.bm)
+    test_report_utils.assert_schema_matches_output(
+        self, self.bm, ignored_keys={"block_m", "block_k", "block_n"}
+    )
+
+  def test_schema_coverage_blockwise(self):
+    """Tests blockwise report schema coverage and selected_block metadata."""
+    self._setup_benchmark(m=128, k=512, n=256, subchannel_size=128)
+    meta = self.bm.get_workload_metadata()
+    for key in ("selected_block_m", "selected_block_k", "selected_block_n"):
+      self.assertIn(key, meta)
+      self.assertGreater(meta[key], 0)
+    for key in ("block_m", "block_k", "block_n"):
+      self.assertNotIn(key, meta)
+    test_report_utils.assert_schema_matches_output(
+        self,
+        self.bm,
+        ignored_keys={
+            "block_m",
+            "block_k",
+            "block_n",
+            "selected_block_m",
+            "selected_block_k",
+            "selected_block_n",
+        },
+    )
+
+  @parameterized.named_parameters(
+      (
+          "subchannel_size_not_multiple_of_128",
+          dict(m=128, k=512, n=256, subchannel_size=64),
+          "multiple of lanes=128",
+      ),
+      (
+          "non_dividing_block_m",
+          dict(
+              m=128,
+              k=512,
+              n=256,
+              subchannel_size=128,
+              block_m=96,
+              block_k=256,
+              block_n=128,
+          ),
+          "must divide matrix dimensions",
+      ),
+      (
+          "block_k_not_divisible_by_subchannel_size",
+          dict(
+              m=128,
+              k=512,
+              n=256,
+              subchannel_size=256,
+              block_m=64,
+              block_k=128,
+              block_n=128,
+          ),
+          "divisible by subchannel_size=256",
+      ),
+      (
+          "unaligned_block_m",
+          dict(
+              m=128,
+              k=512,
+              n=256,
+              subchannel_size=128,
+              block_m=4,
+              block_k=256,
+              block_n=128,
+          ),
+          "multiple of sublanes=8",
+      ),
+      (
+          "unaligned_block_n",
+          dict(
+              m=128,
+              k=512,
+              n=256,
+              subchannel_size=128,
+              block_m=64,
+              block_k=256,
+              block_n=64,
+          ),
+          "multiple of lanes=128",
+      ),
+  )
+  def test_blockwise_params_fail_fast_validation(self, params, err_regex):
+    """Verifies hardware-free validation in __post_init__ without TPU init."""
+    with mock.patch.object(
+        quantized_matmul.pltpu,
+        "get_tpu_info",
+        side_effect=AssertionError("must not query TPU info in __post_init__"),
+    ):
+      with self.assertRaisesRegex(ValueError, err_regex):
+        matmul.QuantizedGemmParams(**params)
+
+  def test_blockwise_pallas_wiring_and_explicit_blocks(self):
+    """Tests sub-channel Pallas dispatch, metadata, and numerical parity."""
+    with mock.patch.object(
+        quantized_matmul,
+        "quantized_matmul",
+        functools.partial(quantized_matmul.quantized_matmul, interpret=True),
+    ):
+      self._setup_benchmark(
+          m=128,
+          k=512,
+          n=256,
+          subchannel_size=128,
+          rhs_quant_dtype="int4",
+          dequantize=True,
+      )
+      expected_default_id = (
+          "m_128_k_512_n_256_bfloat16_to_float8_e4m3fn_rhs_int4_dynamic"
+          "_out_bfloat16_sc128_dequant"
+      )
+      self.assertEqual(self.bm.get_run_identifier(), expected_default_id)
+      a_def, b_def = self.bm.generate_inputs()
+      out_def = self.bm.run_op(a_def, b_def)
+
+      self._setup_benchmark(
+          m=128,
+          k=512,
+          n=256,
+          subchannel_size=128,
+          block_m=64,
+          block_k=256,
+          block_n=128,
+          rhs_quant_dtype="int4",
+          dequantize=True,
+      )
+      expected_explicit_id = (
+          "m_128_k_512_n_256_bfloat16_to_float8_e4m3fn_rhs_int4_dynamic"
+          "_out_bfloat16_sc128_bm64_bk256_bn128_dequant"
+      )
+      self.assertEqual(self.bm.get_run_identifier(), expected_explicit_id)
+      meta = self.bm.get_workload_metadata()
+      self.assertEqual(meta["selected_block_m"], 64)
+      self.assertEqual(meta["selected_block_k"], 256)
+      self.assertEqual(meta["selected_block_n"], 128)
+      a, b = self.bm.generate_inputs()
+      out = self.bm.run_op(a, b)
+      self.assertEqual(out.shape, (128, 256))
+      self.assertEqual(out.dtype, jnp.bfloat16)
+      np.testing.assert_allclose(
+          np.asarray(out, dtype=np.float32),
+          np.asarray(out_def, dtype=np.float32),
+          rtol=1e-2,
+          atol=1e-3,
+      )
+
+  @parameterized.named_parameters(
+      ("dynamic", "dynamic", 51380224.0),
+      ("static", "static", 6422528.0),
+  )
+  def test_blockwise_pallas_scaling_modes(self, scaling, expected_val):
+    """Verifies blockwise Pallas dispatch honors dynamic vs static scaling."""
+    with mock.patch.object(
+        quantized_matmul,
+        "quantized_matmul",
+        functools.partial(quantized_matmul.quantized_matmul, interpret=True),
+    ):
+      self._setup_benchmark(
+          m=128,
+          k=256,
+          n=128,
+          subchannel_size=128,
+          scaling=scaling,
+          dequantize=False,
+      )
+      # Dyadic inputs exact in bfloat16:
+      # A = 112.0 (dynamic qa=448, static qa=224);
+      # B = 56.0  (dynamic qb=448, static qb=112).
+      a = jnp.full((128, 256), 112.0, dtype=jnp.bfloat16)
+      b = jnp.full((256, 128), 56.0, dtype=jnp.bfloat16)
+      out = self.bm.run_op(a, b)
+      np.testing.assert_allclose(
+          np.asarray(out, dtype=np.float32),
+          np.full((128, 128), expected_val, dtype=np.float32),
+          rtol=2e-2,
+      )
+
+  def test_blockwise_param_validation_and_cli_parsing(self):
+    """Tests int=0 defaults, CLI flag parsing, and invalid blockwise errors."""
+    default_cfg = matmul.QuantizedGemmParams(m=128, k=512, n=256)
+    self.assertEqual(default_cfg.subchannel_size, 0)
+    self.assertEqual(
+        (default_cfg.block_m, default_cfg.block_k, default_cfg.block_n),
+        (0, 0, 0),
+    )
+
+    parser = argparse.ArgumentParser()
+    cli.add_dataclass_arguments(parser, matmul.QuantizedGemmParams)
+    parsed = parser.parse_args([
+        "--m",
+        "128",
+        "--k",
+        "512",
+        "--n",
+        "256",
+        "--subchannel_size",
+        "128",
+        "--block_m",
+        "64",
+        "--block_k",
+        "256",
+        "--block_n",
+        "128",
+    ])
+    cli_configs = cli.parse_cli_configs(matmul.QuantizedGemmParams, parsed)
+    self.assertLen(cli_configs, 1)
+    cli_cfg = cli_configs[0]
+    self.assertIsInstance(cli_cfg, matmul.QuantizedGemmParams)
+    self.assertEqual(cli_cfg.subchannel_size, 128)
+    self.assertEqual(
+        (cli_cfg.block_m, cli_cfg.block_k, cli_cfg.block_n), (64, 256, 128)
+    )
+
+    with self.assertRaisesRegex(ValueError, "0 < subchannel_size < k"):
+      matmul.QuantizedGemmParams(m=128, k=512, n=256, subchannel_size=512)
+    with self.assertRaisesRegex(
+        ValueError, "not supported with subchannel_size"
+    ):
+      matmul.QuantizedGemmParams(
+          m=128, k=512, n=256, subchannel_size=128, prequantize_rhs=True
+      )
+    with self.assertRaisesRegex(
+        ValueError, "0 < subchannel_size < k and divide"
+    ):
+      matmul.QuantizedGemmParams(m=128, k=512, n=256, subchannel_size=100)
+    with self.assertRaisesRegex(ValueError, "must be an integer >= 0"):
+      matmul.QuantizedGemmParams(
+          m=128, k=512, n=256, **{"subchannel_size": True}
+      )
+    with self.assertRaisesRegex(ValueError, "must be an integer >= 0"):
+      matmul.QuantizedGemmParams(
+          m=128, k=512, n=256, **{"subchannel_size": 128.0}
+      )
+    with self.assertRaisesRegex(ValueError, "must be an integer >= 0"):
+      matmul.QuantizedGemmParams(
+          m=128, k=512, n=256, **{"subchannel_size": None}
+      )
+    with self.assertRaisesRegex(ValueError, "subchannel_size must be >= 0"):
+      matmul.QuantizedGemmParams(m=128, k=512, n=256, subchannel_size=-128)
+    with self.assertRaisesRegex(ValueError, "block_m must be >= 0"):
+      matmul.QuantizedGemmParams(
+          m=128, k=512, n=256, subchannel_size=128, block_m=-64
+      )
+    with self.assertRaisesRegex(ValueError, "require subchannel_size > 0"):
+      matmul.QuantizedGemmParams(m=128, k=512, n=256, block_m=64)
+    with self.assertRaisesRegex(ValueError, "all be specified together"):
+      matmul.QuantizedGemmParams(
+          m=128, k=512, n=256, subchannel_size=128, block_m=64
+      )
+    self._setup_benchmark(
+        m=4096,
+        k=4096,
+        n=4096,
+        subchannel_size=128,
+        block_m=4096,
+        block_k=4096,
+        block_n=4096,
+    )
+    with self.assertRaisesRegex(ValueError, "exceeding usable budget"):
+      jax.eval_shape(
+          self.bm.run_op,
+          jax.ShapeDtypeStruct((4096, 4096), jnp.bfloat16),
+          jax.ShapeDtypeStruct((4096, 4096), jnp.bfloat16),
+      )
 
 
 if __name__ == "__main__":

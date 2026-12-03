@@ -1,8 +1,7 @@
 """Fused Pallas TPU kernel for the transposed quantization microbenchmark."""
 
-import math
-
 from accelerator_microbenchmarks.core import dtypes
+from accelerator_microbenchmarks.kernels import tiling
 import jax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
@@ -27,21 +26,6 @@ _SINGLE_TILE_MAX_IN_BYTES = 4 << 20
 # double-buffered input/output tiles and persistent scratch fit inside usable
 # VMEM.
 _MAX_INPUT_TILE_BYTES = 16 << 20
-
-
-def _aligned_divisors(dim: int, lanes: int) -> tuple[int, ...]:
-  """Returns divisors of `dim` aligned to `lanes` (descending), or `(dim,)`."""
-  if dim % lanes != 0:
-    return (dim,)
-  num_lane_groups = dim // lanes
-  divisors: list[int] = []
-  for k in range(1, math.isqrt(num_lane_groups) + 1):
-    if num_lane_groups % k == 0:
-      divisors.append(k * lanes)
-      if k * k != num_lane_groups:
-        divisors.append((num_lane_groups // k) * lanes)
-  divisors.sort(reverse=True)
-  return tuple(divisors)
 
 
 def default_transpose_blocks(
@@ -87,6 +71,7 @@ def default_transpose_blocks(
     )
 
   sublanes, lanes = pltpu.Tiling.COMPACT.shape
+  tiling_shape = (sublanes, lanes)
 
   in_bits = dtypes.get_dtype_bits(jnp.dtype(in_dtype))
   out_bits = dtypes.get_dtype_bits(jnp.dtype(out_dtype))
@@ -101,12 +86,7 @@ def default_transpose_blocks(
   max_in_tile_bytes = min(_MAX_INPUT_TILE_BYTES, scoped_vmem_bytes // 4)
 
   def padded_bytes(rows: int, cols: int, bits: int) -> int:
-    # 2D tiles pack `32 // bits` sublane groups along rows (`16` rows for
-    # 16-bit, `32` for 8-bit, `64` for 4-bit), whereas 1-row vectors use compact
-    # sublanes.
-    row_align = sublanes if rows == 1 else sublanes * max(1, 32 // bits)
-    padded_elems = pl.align_to(rows, row_align) * pl.align_to(cols, lanes)
-    return pl.cdiv(padded_elems * bits, 8)
+    return tiling.padded_tile_bytes(rows, cols, bits, tiling_shape=tiling_shape)
 
   # Persistent VMEM buffers held across all grid steps: float32 amax scratch
   # (sublanes, n) and single-buffered scale output (1, n).
@@ -132,8 +112,8 @@ def default_transpose_blocks(
 
   best_tile: tuple[int, int] | None = None
   best_key: tuple[int, int, int] = (-1, -1, -1)
-  for bm in _aligned_divisors(m, lanes):
-    for bn in _aligned_divisors(n, lanes):
+  for bm in tiling.aligned_divisors(m, lanes):
+    for bn in tiling.aligned_divisors(n, lanes):
       if bm == m and bn == n:
         continue
       if not fits_vmem(bm, bn):

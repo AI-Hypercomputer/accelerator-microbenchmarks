@@ -10,6 +10,7 @@ from accelerator_microbenchmarks.core import constants
 from accelerator_microbenchmarks.core import dtypes
 from accelerator_microbenchmarks.core import registry
 from accelerator_microbenchmarks.core import report
+from accelerator_microbenchmarks.kernels import quantized_matmul
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -746,7 +747,7 @@ class QuantScaling(constants.ParamEnum):
 
   Attributes:
     DYNAMIC: Scales are computed on the fly from the absolute maximum of each
-      row or column (`scale = amax / Q_MAX`).
+      row, column, or sub-channel block (`scale = amax / Q_MAX`).
     STATIC: Uses a fixed, compile-time clip bound `0.5 * Q_MAX` (`scale = 0.5`)
       with no `amax` reduction. A non-unit (`!= 1.0`) power-of-2 scale prevents
       XLA from folding away the scale/dequantize multiplications as identity
@@ -765,35 +766,16 @@ def _quantize_per_channel(
     scaling: QuantScaling,
 ) -> tuple[jax.Array, jax.Array]:
   """Quantizes `x` per channel along `reduce_axis`."""
-  q_dtype = jnp.dtype(quant_dtype)
-  q_max = float(dtypes.get_dtype_max(q_dtype))
-  x_f32 = x.astype(jnp.float32)
-
-  if scaling == QuantScaling.STATIC:
-    scale_shape = list(x.shape)
-    scale_shape[reduce_axis] = 1
-    # Use a non-unit power-of-2 bound (`0.5 * q_max` -> `scale = 0.5`) so XLA
-    # cannot elide `x * inv_scale` or `acc * (sf_a * sf_b)` as multiply-by-1
-    # no-ops.
-    static_absmax = 0.5 * q_max
-    scale_f32 = jnp.full(scale_shape, static_absmax / q_max, dtype=jnp.float32)
-    inv_scale_f32 = jnp.reciprocal(scale_f32)
-  elif scaling == QuantScaling.DYNAMIC:
-    amax = jnp.max(jnp.abs(x_f32), axis=reduce_axis, keepdims=True)
-    clamped_amax = jnp.maximum(amax, 1e-7)
-    scale_f32 = clamped_amax / q_max
-    inv_scale_f32 = q_max / clamped_amax
-  else:
+  if scaling not in (QuantScaling.DYNAMIC, QuantScaling.STATIC):
     raise ValueError(
         f"Unsupported scaling mode '{scaling}'; expected 'dynamic' or 'static'."
     )
-
-  q = x_f32 * inv_scale_f32
-  if jnp.issubdtype(q_dtype, jnp.integer):
-    q = jnp.clip(jnp.round(q), -q_max, q_max)
-  else:
-    q = jnp.clip(q, -q_max, q_max)
-  return q.astype(q_dtype), scale_f32
+  return quantized_matmul.quantize_tile(
+      x,
+      q_dtype=quant_dtype,
+      reduce_axis=reduce_axis,
+      dynamic=(scaling == QuantScaling.DYNAMIC),
+  )
 
 
 @dataclasses.dataclass
@@ -854,9 +836,59 @@ class QuantizedGemmParams(MatmulShapeParams):
       default=False,
       metadata={
           "help": (
-              "If True, multiply the accumulator by the row and column"
-              " dequantization scales before casting to out_dtype."
+              "If True, apply LHS and RHS dequantization scales: rescaling the"
+              " final accumulator per channel when subchannel_size == 0, or"
+              " rescaling each sub-channel partial dot inside the K loop when"
+              " subchannel_size > 0. With subchannel_size > 0 and dynamic"
+              " scaling, dequantize=False sums differently scaled partial dots"
+              " and serves as a diagnostic ablation for isolating rescaling"
+              " cost rather than a recoverable GEMM output."
           )
+      },
+  )
+  subchannel_size: int = dataclasses.field(
+      default=0,
+      metadata={
+          "min": 0,
+          "help": (
+              "Sub-channel quantization group size along K (multiple of 128,"
+              " e.g. 128 or 512). 0 uses per-channel (1 x K) quantization;"
+              " subchannel_size > 0 dispatches to the fused Pallas"
+              " quantized_matmul kernel."
+          ),
+      },
+  )
+  block_m: int = dataclasses.field(
+      default=0,
+      metadata={
+          "min": 0,
+          "help": (
+              "Explicit Pallas M tile size override (0 = automatic hardware"
+              " VMEM sizing; requires subchannel_size > 0 and must be set"
+              " together with block_k and block_n)."
+          ),
+      },
+  )
+  block_k: int = dataclasses.field(
+      default=0,
+      metadata={
+          "min": 0,
+          "help": (
+              "Explicit Pallas K tile size override (0 = automatic hardware"
+              " VMEM sizing; requires subchannel_size > 0 and must be set"
+              " together with block_m and block_n)."
+          ),
+      },
+  )
+  block_n: int = dataclasses.field(
+      default=0,
+      metadata={
+          "min": 0,
+          "help": (
+              "Explicit Pallas N tile size override (0 = automatic hardware"
+              " VMEM sizing; requires subchannel_size > 0 and must be set"
+              " together with block_m and block_k)."
+          ),
       },
   )
 
@@ -864,18 +896,34 @@ class QuantizedGemmParams(MatmulShapeParams):
     if "rhs_quant_dtype" not in self._explicit_fields:
       self.rhs_quant_dtype = self.quant_dtype
     super().__post_init__()
-    if self.rhs_quant_dtype != self.quant_dtype and not (
-        self.rhs_quant_dtype == dtypes.DType.INT4
-        and self.quant_dtype in (
-            dtypes.DType.FLOAT8_E4M3FN,
-            dtypes.DType.FLOAT8_E5M2,
+    quantized_matmul.validate_quant_dtype_pair(
+        dtypes.parse_dtype(self.quant_dtype),
+        dtypes.parse_dtype(self.rhs_quant_dtype),
+    )
+    explicit_blocks = (self.block_m, self.block_k, self.block_n)
+    if self.subchannel_size > 0:
+      if self.prequantize_rhs:
+        raise ValueError(
+            "prequantize_rhs=True is not supported with subchannel_size."
         )
-    ):
+      if any(explicit_blocks) and not all(explicit_blocks):
+        raise ValueError(
+            "block_m, block_k, and block_n must all be specified together or"
+            " all left at 0."
+        )
+      quantized_matmul.check_tile_shapes(
+          self.m,
+          self.k,
+          self.n,
+          sc_size=self.subchannel_size,
+          block_m=self.block_m if all(explicit_blocks) else None,
+          block_k=self.block_k if all(explicit_blocks) else None,
+          block_n=self.block_n if all(explicit_blocks) else None,
+          sc_name="subchannel_size",
+      )
+    elif any(explicit_blocks):
       raise ValueError(
-          "rhs_quant_dtype must match quant_dtype or be 'int4' paired with an"
-          " FP8 quant_dtype ('float8_e4m3fn' or 'float8_e5m2'), got"
-          f" quant_dtype='{self.quant_dtype}',"
-          f" rhs_quant_dtype='{self.rhs_quant_dtype}'."
+          "block_m, block_k, and block_n require subchannel_size > 0."
       )
 
   def with_generation_defaults(
@@ -897,7 +945,7 @@ class QuantizedGemmParams(MatmulShapeParams):
 
 @registry.benchmark_registry.register("gemm_quantized", is_experimental=True)
 class QuantizedGemmBenchmark(BaseGemmBenchmark[QuantizedGemmParams]):
-  """[EXPERIMENTAL] GEMM with per-channel quantization of A and B."""
+  """[EXPERIMENTAL] GEMM with per-channel or sub-channel quantization."""
 
   Config = QuantizedGemmParams  # pylint: disable=invalid-name
   requires_ici: bool = False
@@ -909,6 +957,7 @@ class QuantizedGemmBenchmark(BaseGemmBenchmark[QuantizedGemmParams]):
       ("m", report.format_str),
       ("k", report.format_str),
       ("n", report.format_str),
+      ("subchannel_size", report.format_str),
       ("prequantize_rhs", report.format_str),
       ("scaling", report.format_str),
       ("dequantize", report.format_str),
@@ -919,9 +968,27 @@ class QuantizedGemmBenchmark(BaseGemmBenchmark[QuantizedGemmParams]):
       ("xprof_tflops_per_chip", report.format_2f),
   )
 
+  _resolved_blocks: tuple[int, int, int] | None = None
+
   def get_compute_dtype(self) -> str:
     """Returns the LHS quantized dtype, which determines the MXU peak TFLOPS."""
     return str(self.config.quant_dtype)
+
+  def _resolve_pallas_blocks(self) -> tuple[int, int, int]:
+    """Resolves `(block_m, block_k, block_n)` for Pallas sub-channel mode."""
+    cfg = self.config
+    if cfg.subchannel_size <= 0:
+      raise ValueError("Pallas blocks require subchannel_size > 0.")
+    if cfg.block_m > 0:
+      return cfg.block_m, cfg.block_k, cfg.block_n
+    return quantized_matmul.default_quantized_matmul_blocks(
+        cfg.m,
+        cfg.k,
+        cfg.n,
+        sc_size=cfg.subchannel_size,
+        in_dtype=dtypes.parse_dtype(cfg.in_dtype),
+        out_dtype=dtypes.parse_dtype(cfg.out_dtype),
+    )
 
   def setup(self):
     if self.mesh is None:
@@ -930,6 +997,42 @@ class QuantizedGemmBenchmark(BaseGemmBenchmark[QuantizedGemmParams]):
     quant_dtype = dtypes.parse_dtype(cfg.quant_dtype)
     rhs_quant_dtype = dtypes.parse_dtype(cfg.rhs_quant_dtype)
     out_dtype = dtypes.parse_dtype(cfg.out_dtype)
+
+    if cfg.subchannel_size > 0:
+      bm, bk, bn = self._resolve_pallas_blocks()
+      self._resolved_blocks = (bm, bk, bn)
+      sc_size = cfg.subchannel_size
+      is_dynamic = cfg.scaling == QuantScaling.DYNAMIC
+
+      def per_device_pallas_fn(a, b):
+        with jax.named_scope(constants.MARKER):
+          return quantized_matmul.quantized_matmul(
+              a,
+              b,
+              sc_size=sc_size,
+              block_m=bm,
+              block_k=bk,
+              block_n=bn,
+              quant_dtype=quant_dtype,
+              rhs_quant_dtype=rhs_quant_dtype,
+              out_dtype=out_dtype,
+              dynamic=is_dynamic,
+              dequantize=cfg.dequantize,
+          )
+
+      replicated = jax.sharding.PartitionSpec(None, None)
+      self._jit_fn = jax.jit(
+          jax.shard_map(
+              per_device_pallas_fn,
+              mesh=self.mesh,
+              in_specs=(replicated, replicated),
+              out_specs=replicated,
+              check_vma=False,
+          )
+      )
+      return
+
+    self._resolved_blocks = None
     both_int = jnp.issubdtype(quant_dtype, jnp.integer) and jnp.issubdtype(
         rhs_quant_dtype, jnp.integer
     )
@@ -986,11 +1089,28 @@ class QuantizedGemmBenchmark(BaseGemmBenchmark[QuantizedGemmParams]):
         f"m_{cfg.m}_k_{cfg.k}_n_{cfg.n}_"
         f"{cfg.in_dtype}_to_{quant_str}_{cfg.scaling}_out_{cfg.out_dtype}"
     )
+    if cfg.subchannel_size > 0:
+      run_id += f"_sc{cfg.subchannel_size}"
+      if cfg.block_m > 0:
+        run_id += f"_bm{cfg.block_m}_bk{cfg.block_k}_bn{cfg.block_n}"
     if cfg.dequantize:
       run_id += "_dequant"
     if cfg.prequantize_rhs:
       run_id += "_weight_offline"
     return run_id
+
+  def get_workload_metadata(self) -> dict[str, Any]:
+    metadata = super().get_workload_metadata()
+    if self.config.subchannel_size > 0:
+      bm, bk, bn = (
+          self._resolved_blocks
+          if self._resolved_blocks is not None
+          else self._resolve_pallas_blocks()
+      )
+      metadata["selected_block_m"] = bm
+      metadata["selected_block_k"] = bk
+      metadata["selected_block_n"] = bn
+    return metadata
 
   def generate_inputs(self) -> tuple[Any, ...]:
     cfg = self.config
