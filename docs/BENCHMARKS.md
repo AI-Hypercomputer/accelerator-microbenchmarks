@@ -67,7 +67,7 @@ Throughput and bandwidth metrics follow
 | **`hbm`** | Memory Bandwidth (`GB/s`) & Roofline (`%`) | `*_bandwidth_per_{device,chip,host}_gb_s` (measured/derived/`None` per `scope`) |
 | **`host_to_device` / `device_to_host`** | Host I/O Bandwidth (`GB/s`) & Roofline (`%`) | `*_bandwidth_per_{device,chip,host}_gb_s` (measured/derived/`None` per `scope`) |
 | **`device_to_device`** | Link Bandwidth (`GB/s`) | `*_bandwidth_per_device_gb_s` |
-| **`all_reduce` / `all_gather` / `all_to_all`** | ICI Collective Bus Bandwidth (`GB/s`) | `*_bandwidth_per_chip_gb_s` (+ ICI roofline `%` for `all_to_all`) |
+| **`all_reduce` / `all_gather` / `all_to_all` / `reduce_scatter`** | ICI Collective Bus Bandwidth (`GB/s`) | `*_bandwidth_per_chip_gb_s` (+ ICI roofline `%` for `all_to_all`) |
 | **`dcn_all_reduce` / `dcn_all_to_all`** | Multi-Slice DCN Bus Bandwidth (`Gbit/s`) | `wall_clock_bandwidth_per_host_gbps` (`xprof_*` not populated) |
 
 ---
@@ -530,11 +530,11 @@ multiplication replicated on each device:
 
 ---
 
-<a id="25-collective-communications-all_reduce-all_gather-all_to_all"></a>
-### 2.5 ICI Collective Communications (`all_reduce`, `all_gather`, `all_to_all`)
+<a id="25-collective-communications-all_reduce-all_gather-all_to_all-reduce_scatter"></a>
+### 2.5 ICI Collective Communications (`all_reduce`, `all_gather`, `all_to_all`, `reduce_scatter`)
 
 - **Operation**: Evaluates intra-slice ICI collectives (`all_reduce`,
-    `all_gather`, `all_to_all`) across a configurable 2D/3D device mesh
+    `all_gather`, `all_to_all`, `reduce_scatter`) across a configurable 2D/3D device mesh
     (`mesh_shape`) and active collective axis pattern (`sharding_strategy`) on
     single-host or multi-host topologies.
 
@@ -594,8 +594,8 @@ size `S = matrix_dim × 8 × 128 × dtype_bytes` (`shard_size_mib = S / 2^20`; f
 | `device_placement` | `str` | `"mesh_utils"` | All ICI Collectives | `"mesh_utils"` (topology-aware) or `"id_sorted"` (sorted by `device.id`). Ignored when `mesh_shape` is `None`. |
 | `sharding_strategy` | `Optional[str]` | `None` | All ICI Collectives | Active collective axis pattern matching `mesh_shape` dimensionality (axes `> 1` participate; defaults to all mesh axes if `None`). Ignored when `mesh_shape` is `None`. |
 | `matrix_dim` | `int` | `1024` | All ICI Collectives | Leading dimension of `(matrix_dim, 8, 128)`. `all_to_all` and `reduce_scatter` floor `matrix_dim` to a multiple of `R` (raise `ValueError` if `< R`) and report the input as `requested_matrix_dim`. |
-| `dtype` | `str` | `"bfloat16"` | All ICI Collectives | Element dtype (e.g., `bfloat16`, `float32`; `all_reduce` requires integer or floating). |
-| `reduce_op` | `str` | `"sum"` | `all_reduce` only | Reduction operator (`"sum"`, `"mean"`, `"max"`, `"min"`). |
+| `dtype` | `str` | `"bfloat16"` | All ICI Collectives | Element dtype (e.g., `bfloat16`, `float32`; `all_reduce` and `reduce_scatter` require integer or floating). |
+| `reduce_op` | `str` | `"sum"` | `all_reduce` only | Reduction operator (`"sum"`, `"mean"`, `"max"`, `"min"`). `reduce_scatter` always sums. |
 | `seed` | `int` | `0` | All ICI Collectives | PRNG seed for tensor initialization. |
 
 #### Collective Bus Bandwidth Formulas (`transfer_size_per_chip_mib`)
@@ -611,6 +611,7 @@ and $$C$$ sending rings per chip ($$2$$ for `parallel` dual-device, else $$1$$;
 | **`all_reduce`** | `jax.lax.psum` / `pmean` / `pmax` / `pmin` | $$2 \times S \times \frac{P}{R}$$ | $$C$$ | $$2 \times S \times \left(\frac{P}{R}\right) \times C$$ |
 | **`all_gather`** | `jax.lax.all_gather` | $$S \times P$$ | $$C$$ | $$S \times P \times C$$ |
 | **`all_to_all`** | `jax.lax.all_to_all` | $$S \times \frac{P}{R}$$ | $$D$$ | $$S \times \left(\frac{P}{R}\right) \times D$$ |
+| **`reduce_scatter`** | `jax.lax.psum_scatter` | $$S \times \frac{P}{R}$$ | $$C$$ | $$S \times \left(\frac{P}{R}\right) \times C$$ |
 
 #### Reported Metrics
 
@@ -626,46 +627,6 @@ and $$C$$ sending rings per chip ($$2$$ for `parallel` dual-device, else $$1$$;
         when `mesh_shape` is `None`).
     - `replica_group_type` (`"parallel"` or `"non-parallel"`) and
         `requested_matrix_dim` (`all_to_all` and `reduce_scatter`).
-
-<details class="experimental" markdown="1">
-<summary><strong>2.5.1 Reduce-Scatter (<code>reduce_scatter</code>)</strong> <code>[EXPERIMENTAL]</code></summary>
-<a id="251-reduce-scatter-reduce_scatter-experimental"></a>
-
-Benchmarks distributed sum reduction + scatter
-(`jax.lax.psum_scatter(..., tiled=True)`) across active ICI mesh axes
-(`sharding_strategy`). Each participating device holds the same per-device
-input `(matrix_dim, 8, 128)` as the other collectives (byte size $$S$$ from
-§2.5) and keeps one reduced `(matrix_dim / R, 8, 128)` output chunk (where
-$$R$$ is `replica_group_rank`), so `matrix_dim` is floored to a multiple of
-$$R$$.
-
-**Parameters:**
-
-| Parameter | Type | Default | Description |
-| :--- | :--- | :--- | :--- |
-| `mesh_shape` | `Optional[str]` | `None` | Logical TPU mesh dimensions `'DxDyDz'` or `'DxDy'` (defaults to 1D mesh over all devices if `None`). |
-| `device_placement` | `str` | `"mesh_utils"` | `"mesh_utils"` or `"id_sorted"` (ignored when `mesh_shape` is `None`). |
-| `sharding_strategy` | `Optional[str]` | `None` | Active collective axis pattern matching `mesh_shape` dimensionality (axes `> 1` participate; ignored when `mesh_shape` is `None`). |
-| `matrix_dim` | `int` | `1024` | Leading dimension of the per-device input `(matrix_dim, 8, 128)`. Floored to a multiple of $$R$$ (raises `ValueError` if `< R`); the configured value is reported as `requested_matrix_dim`. |
-| `dtype` | `str` | `"bfloat16"` | Element dtype (integer or floating non-sub-byte dtypes, e.g., `bfloat16`, `float32`, `int32`; always sum reduction, no `reduce_op`). |
-| `seed` | `int` | `0` | PRNG seed for tensor initialization. |
-
-**Bus Bandwidth Formula & Reported Metrics:**
-
-- **Per-Device / Per-Chip Transfer Size**:
-    $$S \times \frac{P}{R}$$ per device (each device receives one $$S / R$$
-    chunk to reduce from every peer); $$S \times (P / R) \times C$$ per chip
-    (`transfer_size_per_chip_mib`), where $$C$$ is sending rings per chip from
-    the §2.5 table (`2` for `parallel` dual-device, else `1`). Earlier versions
-    used a `(R, matrix_dim, 256)` input, so their `shard_size_mib`,
-    `transfer_size_per_chip_mib`, and bandwidth are not comparable.
-- **Reported Metrics**: `{wall_clock|xprof}_bandwidth_per_chip_gb_s`,
-    `shard_size_mib` ($$S / 2^{20}$$), `transfer_size_per_chip_mib`,
-    `replica_group_rank`, `replica_group_type`, and `requested_matrix_dim`.
-
-**Example Config (`tpums benchmark run-config`):**
-[`configs/tpu7x/2x2x1/reduce_scatter.yaml`](../configs/tpu7x/2x2x1/reduce_scatter.yaml)
-</details>
 
 ---
 
@@ -712,10 +673,8 @@ $$R$$.
 > [`gemm_chained`](#212-chained-matrix-multiplication--determinism-check-gemm_chained-experimental),
 > [`gemm_pulse`](#213-gemm-pulse-gemm_pulse-experimental),
 > [`gemm_quantized`](#214-quantized-matrix-multiplication-gemm_quantized-experimental))
-> and [`reduce_scatter`](#251-reduce-scatter-reduce_scatter-experimental) live
-> under [§2.1](#21-matrix-multiplication-gemm) and
-> [§2.5](#25-collective-communications-all_reduce-all_gather-all_to_all); the
-> remaining 11 are grouped below.
+> live under [§2.1](#21-matrix-multiplication-gemm); the remaining 11 are
+> grouped below.
 
 **Shared Memory-Bound Metric Set (Cards 3.1–3.3):** Every memory-bound op in
 3.1–3.3 reports `{wall_clock|xprof}_bandwidth_per_{device,chip}_gb_s`,
