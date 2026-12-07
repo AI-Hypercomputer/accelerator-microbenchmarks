@@ -316,7 +316,10 @@ Configuration files define a top-level `benchmark:` mapping containing:
     `all_reduce`; see [Benchmark Catalog](#benchmark-catalog)).
 - **`model_preset:`** *(optional)* — Predefined LLM architecture preset
     (`LLM-36B`, `LLM-100B`, `LLM-200B`, or `LLM-400B`) supplying baseline model
-    dimensions before `params:`.
+    dimensions before `params:`. Only the preset fields that are parameters of
+    the benchmark are applied (e.g. `seq_len` and `head_dim` for
+    `attention_flashed`); a preset that sets no parameter of the benchmark
+    (e.g. on `gemm`) is rejected.
 - **`xprof_timing:`** *(optional)* — Boolean (`true` / `false`) to enable XProf
     hardware trace collection and device timing analysis.
 - **`xprof_device_timing_aggregation:`** *(optional)* — Device timing
@@ -336,7 +339,8 @@ benchmark:
   name: gemm                      # Target <benchmark_name>
   xprof_timing: true              # Enable hardware trace timing and XProf capture
 
-  # 1. Optional model preset (`model_preset: LLM-200B`) supplies Stage 1 defaults
+  # 1. Optional model preset (e.g. `model_preset: LLM-200B` on `attention_flashed`;
+  #    `gemm` takes no preset field) supplies Stage 1 defaults
 
   # 2. Baseline parameters shared across all generated executions
   params:
@@ -361,7 +365,8 @@ benchmark:
 **Parameter Precedence & Evaluation Order (4 Stages):**
 
 1. **`model_preset:`** *(optional)* — Loads predefined LLM architecture
-    defaults (`LLM-36B`, `LLM-100B`, `LLM-200B`, `LLM-400B`).
+    defaults (`LLM-36B`, `LLM-100B`, `LLM-200B`, `LLM-400B`) for the parameters
+    the benchmark defines.
 2. **`params:`** — Defines baseline parameters shared across all generated runs
     (overrides `model_preset:` defaults).
 3. **`cases:` or `cases_from_csv:`** — Applies per-case parameter overrides on

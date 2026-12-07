@@ -26,7 +26,7 @@ def _find_all_benchmark_configs() -> list[tuple[str, str]]:
       os.path.join(os.path.dirname(__file__), "..", "configs")
   )
   if not os.path.isdir(configs_dir):
-    return []
+    raise FileNotFoundError(f"Benchmark configs not found at {configs_dir}.")
 
   discovered = []
   for root, _, files in os.walk(configs_dir):
@@ -166,10 +166,10 @@ benchmark:
     self.assertEqual(expanded[1]["param2"], 2)
 
   def test_load_config_with_model_preset(self):
-    """Test loading a config with model presets."""
+    """Verifies a model preset supplies only the fields the benchmark defines."""
     yaml_content = """
 benchmark:
-  name: swiglu
+  name: transformer_layer_moe
   model_preset: LLM-36B
 """
     config_path = os.path.join(self.test_dir.name, "config_model_preset.yaml")
@@ -178,10 +178,11 @@ benchmark:
 
     expanded = config.load_config(config_path)
 
-    self.assertLen(expanded, 1)
-    self.assertEqual(expanded[0]["name"], "swiglu")
-    self.assertEqual(expanded[0]["layers"], 60)
-    self.assertEqual(expanded[0]["model_dim"], 7168)
+    # LLM-36B also defines fields such as `layers`, which
+    # TransformerLayerParams lacks.
+    self.assertEqual(
+        expanded, [{"name": "transformer_layer_moe", "model_dim": 7168}]
+    )
 
   @mock.patch.object(csv_loader, "load_cases_from_csv", spec_set=True)
   def test_load_config_with_cases_from_csv(self, mock_load_csv):
@@ -328,7 +329,7 @@ benchmark:
 
     # Point 0: Case 0 (head_dim=64), causal=True
     self.assertEqual(expanded[0]["name"], "attention_flashed")
-    self.assertEqual(expanded[0]["layers"], 60)  # Stage 1: from LLM-36B
+    self.assertEqual(expanded[0]["num_q_heads"], 56)  # Stage 1: from LLM-36B
     self.assertEqual(
         expanded[0]["seq_len"], 4096
     )  # Stage 2: params override (was 8192)
@@ -465,8 +466,72 @@ benchmark:
     self.assertEqual(expanded[0]["seq_len"], 2048)
     self.assertEqual(expanded[1]["seq_len"], 4096)
     # Ensure other model preset defaults are preserved
-    self.assertEqual(expanded[0]["model_dim"], 7168)
-    self.assertEqual(expanded[1]["model_dim"], 7168)
+    self.assertEqual(expanded[0]["head_dim"], 128)
+    self.assertEqual(expanded[1]["head_dim"], 128)
+
+  def test_load_config_model_preset_keeps_unknown_params_key(self):
+    """Verifies only preset fields are filtered, not keys written in `params:`."""
+    yaml_content = """
+benchmark:
+  name: attention_flashed
+  model_preset: LLM-36B
+  params:
+    head_dim: 64
+    not_a_field: 1
+"""
+    config_path = os.path.join(self.test_dir.name, "config_preset_fields.yaml")
+    with open(config_path, "w", encoding="utf-8") as f:
+      f.write(yaml_content)
+
+    expanded = config.load_config(config_path)
+
+    self.assertEqual(
+        expanded,
+        [{
+            "name": "attention_flashed",
+            "seq_len": 8192,
+            "num_q_heads": 56,
+            "num_kv_heads": 56,
+            "head_dim": 64,
+            "not_a_field": 1,
+        }],
+    )
+
+  def test_load_config_model_preset_without_matching_field_raises_error(self):
+    """Verifies a preset that sets no field of the benchmark raises ValueError."""
+    yaml_content = """
+benchmark:
+  name: gemm
+  model_preset: LLM-36B
+  params:
+    m: 2
+"""
+    config_path = os.path.join(self.test_dir.name, "config_preset_unused.yaml")
+    with open(config_path, "w", encoding="utf-8") as f:
+      f.write(yaml_content)
+
+    with self.assertRaisesRegex(
+        ValueError,
+        "Model preset 'LLM-36B' sets no parameter of benchmark 'gemm'; remove"
+        " 'model_preset:'",
+    ):
+      config.load_config(config_path)
+
+  def test_load_config_model_preset_unregistered_benchmark_raises_error(self):
+    """Verifies a preset on an unregistered benchmark raises KeyError."""
+    yaml_content = """
+benchmark:
+  name: not_a_benchmark
+  model_preset: LLM-36B
+"""
+    config_path = os.path.join(
+        self.test_dir.name, "config_preset_unregistered.yaml"
+    )
+    with open(config_path, "w", encoding="utf-8") as f:
+      f.write(yaml_content)
+
+    with self.assertRaisesRegex(KeyError, "'not_a_benchmark' not found"):
+      config.load_config(config_path)
 
   def test_load_config_unrecognized_key_in_benchmark_raises_error(self):
     """Verifies that unrecognized keys directly under benchmark raise ValueError."""
@@ -771,20 +836,15 @@ benchmark:
         csv_loader, "load_cases_from_csv", side_effect=_load_csv_for_test
     ):
       expanded = config.load_config(config_path)
-    parts = config_path.split(os.sep)
-    is_nested_sample_config = (
-        "sample_configs" in parts and parts[-2] != "sample_configs"
-    )
     self.assertNotEmpty(expanded)
     for item in expanded:
       self.assertIn("name", item)
-      if not is_nested_sample_config:
-        params = dict(item)
-        name = params.pop("name")
-        params.pop("xprof_timing", None)
-        params.pop("xprof_device_timing_aggregation", None)
-        bench_cls = registry.benchmark_registry.get_benchmark(name)
-        bench_cls.Config(**params)
+      params = dict(item)
+      name = params.pop("name")
+      params.pop("xprof_timing", None)
+      params.pop("xprof_device_timing_aggregation", None)
+      bench_cls = registry.benchmark_registry.get_benchmark(name)
+      bench_cls.Config(**params)
 
   @parameterized.named_parameters(
       (

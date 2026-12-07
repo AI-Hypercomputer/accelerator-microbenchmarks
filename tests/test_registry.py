@@ -296,6 +296,29 @@ class RegistryTest(absltest.TestCase):
           "rpa", generation="gen_custom", block_q=128
       )
 
+  def test_config_field_names(self):
+    """Verify config_field_names returns the init fields of a benchmark Config."""
+
+    @dataclasses.dataclass
+    class RpaConfig:
+      block_q: int = 32
+      block_kv: int = 64
+      derived: int = dataclasses.field(default=0, init=False)
+
+    @self.test_registry.register("rpa", aliases=["ragged_paged_attention"])
+    class RpaBenchmark:  # pylint: disable=unused-variable
+      Config = RpaConfig  # pylint: disable=invalid-name
+
+    self.assertEqual(
+        self.test_registry.config_field_names("rpa"), {"block_q", "block_kv"}
+    )
+    self.assertEqual(
+        self.test_registry.config_field_names("ragged_paged_attention"),
+        {"block_q", "block_kv"},
+    )
+    with self.assertRaisesRegex(KeyError, "'nonexistent' not found"):
+      self.test_registry.config_field_names("nonexistent")
+
 
 if __name__ == "__main__":
   absltest.main()

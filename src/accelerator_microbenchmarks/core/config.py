@@ -9,6 +9,7 @@ from typing import Any
 from accelerator_microbenchmarks.core import constants
 from accelerator_microbenchmarks.core import csv_loader
 from accelerator_microbenchmarks.core import model_configs
+from accelerator_microbenchmarks.core import registry
 import yaml
 
 
@@ -144,6 +145,11 @@ def _validate_disjoint_sweep_keys(
 def load_config(path: str) -> list[dict[str, Any]]:
   """Load and expand a single-benchmark YAML configuration.
 
+  A model preset describes a whole model, of which each benchmark uses only some
+  fields, so 'model_preset:' supplies only the fields that the benchmark's
+  `Config` defines. Keys written in 'params:', 'cases:' / 'cases_from_csv:' and
+  'sweep:' are always kept.
+
   Args:
     path: Path to the YAML configuration file.
 
@@ -152,8 +158,10 @@ def load_config(path: str) -> list[dict[str, Any]]:
       <benchmark_name>.
 
   Raises:
-    ValueError: If the file is not a dictionary, lacks 'benchmark:', or violates
-      schema constraints.
+    ValueError: If the file is not a dictionary, lacks 'benchmark:', violates
+      schema constraints, or names a model preset that sets no parameter of the
+      benchmark.
+    KeyError: If 'model_preset:' is set and the benchmark is not registered.
   """
   with open(path, "r", encoding="utf-8") as f:
     data = yaml.safe_load(f)
@@ -225,9 +233,19 @@ def load_config(path: str) -> list[dict[str, Any]]:
         f"Unknown model preset '{model_name}'. Valid presets are:"
         f" {sorted(model_configs.MODELS.keys())}."
     )
-  model_defaults = (
-      dataclasses.asdict(model_configs.MODELS[model_name]) if model_name else {}
-  )
+  model_defaults = {}
+  if model_name:
+    accepted = registry.benchmark_registry.config_field_names(benchmark_name)
+    model_defaults = {
+        k: v
+        for k, v in dataclasses.asdict(model_configs.MODELS[model_name]).items()
+        if k in accepted
+    }
+    if not model_defaults:
+      raise ValueError(
+          f"Model preset '{model_name}' sets no parameter of benchmark"
+          f" '{benchmark_name}'; remove '{BenchmarkKey.MODEL_PRESET.value}:'."
+      )
 
   # Validate and extract cases
   cases_list = None

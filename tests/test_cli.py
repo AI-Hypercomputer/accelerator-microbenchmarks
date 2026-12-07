@@ -317,6 +317,48 @@ benchmark:
     self.assertNotEmpty(kwargs["tasks"])
 
   @mock.patch.object(runner, "run_benchmarks")
+  def test_benchmark_run_config_model_preset_sets_only_benchmark_fields(
+      self, mock_run_benchmarks
+  ):
+    """Verifies run-config applies only the preset fields the benchmark defines."""
+    fake_config = self.create_tempfile(content="""
+benchmark:
+  name: attention_flashed
+  model_preset: LLM-200B
+  params:
+    head_dim: 64
+""")
+    cli.run(["benchmark", "run-config", fake_config.full_path])
+    mock_run_benchmarks.assert_called_once()
+    _, kwargs = mock_run_benchmarks.call_args
+    # LLM-200B also defines fields such as `layers` that AttentionParams lacks.
+    self.assertEqual(
+        kwargs["tasks"],
+        [(
+            "attention_flashed",
+            attention.AttentionParams(
+                seq_len=16384, num_q_heads=128, num_kv_heads=8, head_dim=64
+            ),
+        )],
+    )
+
+  @mock.patch.object(runner, "run_benchmarks")
+  def test_benchmark_run_config_model_preset_keeps_unknown_params_error(
+      self, mock_run_benchmarks
+  ):
+    """Verifies an unknown key in `params:` still raises with a model preset."""
+    fake_config = self.create_tempfile(content="""
+benchmark:
+  name: attention_flashed
+  model_preset: LLM-200B
+  params:
+    layers: 2
+""")
+    with self.assertRaisesRegex(TypeError, "unexpected keyword argument"):
+      cli.run(["benchmark", "run-config", fake_config.full_path])
+    mock_run_benchmarks.assert_not_called()
+
+  @mock.patch.object(runner, "run_benchmarks")
   def test_benchmark_run_config_with_unknown_flags(self, mock_run_benchmarks):
     """Verifies that unknown flags (e.g. Borg infrastructure flags) are ignored."""
     fake_config = self.create_tempfile(content="""

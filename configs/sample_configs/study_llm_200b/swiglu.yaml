@@ -1,7 +1,6 @@
 # High-Fidelity Study Configuration: LLM-200B
 benchmark:
   name: swiglu
-  model_preset: "LLM-200B"
   params:
     min_duration_s: 5.0
     warmup_tries: 10

@@ -103,10 +103,7 @@ class BenchmarkRegistry:
       raise KeyError(
           f"Cannot register param defaults for unknown benchmark '{name}'."
       )
-    public_cls = self._benchmarks[primary]
-    valid_fields = {
-        f.name for f in dataclasses.fields(public_cls.Config) if f.init
-    }
+    valid_fields = self.config_field_names(primary)
     invalid_keys = sorted(set(defaults) - valid_fields)
     if invalid_keys:
       raise ValueError(
@@ -129,6 +126,11 @@ class BenchmarkRegistry:
       return {}
     primary = self.resolve_name(name)
     return dict(self._param_defaults.get((primary, str(generation)), {}))
+
+  def config_field_names(self, name: str) -> frozenset[str]:
+    """Returns the init field names of the `Config` of benchmark `name`."""
+    config_cls = self.get_benchmark(name).Config
+    return frozenset(f.name for f in dataclasses.fields(config_cls) if f.init)
 
   def get_benchmark(
       self, name: str, generation: str | None = None
