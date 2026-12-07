@@ -1,17 +1,11 @@
 # TPUMS: TPU Microbenchmark Suite
 
-[![Status](https://img.shields.io/badge/Status-Pre--Release-yellow.svg)](#overview) [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/) [![JAX](https://img.shields.io/badge/JAX-0.12+-red.svg)](https://github.com/google/jax) [![Hardware](https://img.shields.io/badge/Hardware-TPU7x%20(Ironwood)%20%7C%20TPU%20v6e%20(Trillium)-orange.svg)](https://cloud.google.com/tpu)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/) [![JAX](https://img.shields.io/badge/JAX-0.12+-red.svg)](https://github.com/google/jax) [![Hardware](https://img.shields.io/badge/Hardware-TPU7x%20(Ironwood)%20%7C%20TPU%20v6e%20(Trillium)-orange.svg)](https://cloud.google.com/tpu)
 
 **TPUMS (TPU Microbenchmark Suite)** is a modular, high-fidelity benchmarking
 and profiling framework designed to evaluate the compute, memory, and
 interconnect performance of Cloud TPUs (currently targeting **TPU7x (Ironwood)**
 [`tpu7x`] and **TPU v6e (Trillium)** [`v6e`]) using JAX.
-
-> [!IMPORTANT]
-> **Project Status — Active Development (Pre-Release):** TPUMS is currently
-> under active development and has not yet reached an official stable release.
-> CLI flags, YAML configuration schemas, and reported metric names may evolve
-> prior to the first tagged release.
 
 ---
 
