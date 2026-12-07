@@ -75,6 +75,7 @@ class BenchmarkLoaderTest(absltest.TestCase):
             "dcn_all_to_all",
             "all_gather",
             "all_to_all",
+            "reduce_scatter",
             "device_to_device",
             "host_to_device",
             "device_to_host",
@@ -86,9 +87,6 @@ class BenchmarkLoaderTest(absltest.TestCase):
 
   def test_experimental_benchmarks(self):
     """Verify that experimental benchmarks are marked as experimental."""
-    self.assertTrue(
-        registry.benchmark_registry.is_experimental("reduce_scatter")
-    )
     self.assertTrue(
         registry.benchmark_registry.is_experimental("gemm_throttling")
     )

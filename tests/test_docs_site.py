@@ -663,15 +663,14 @@ class DocsSiteTest(absltest.TestCase):
     self.assertIn("--include_experimental", scannable)
     self.assertEqual(
         scannable.count('<details class="experimental" markdown="1">'),
-        9,
+        8,
     )
-    self.assertEqual(scannable.count("<code>[EXPERIMENTAL]</code>"), 9)
+    self.assertEqual(scannable.count("<code>[EXPERIMENTAL]</code>"), 8)
     for anchor_id in (
         "211-gemm-throttling-gemm_throttling-experimental",
         "212-chained-matrix-multiplication--determinism-check-gemm_chained-experimental",
         "213-gemm-pulse-gemm_pulse-experimental",
         "214-quantized-matrix-multiplication-gemm_quantized-experimental",
-        "251-reduce-scatter-reduce_scatter-experimental",
         "3-experimental-benchmarks",
     ):
       self.assertIn(f'<a id="{anchor_id}"></a>', benchmarks_md)
