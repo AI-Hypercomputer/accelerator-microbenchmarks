@@ -268,6 +268,322 @@ class QuantizedMatmulBlocksTest(parameterized.TestCase):
         vmem_budget_bytes=64 << 20,
     )
 
+  def test_default_blocks_weight_offline_and_decode_pipeline(self):
+    """Verifies compressed RHS unlocks larger tiles and deep decode K steps."""
+    tile_64m_online = quantized_matmul.default_quantized_matmul_blocks(
+        4096,
+        16384,
+        16384,
+        sc_size=512,
+        in_dtype=jnp.bfloat16,
+        out_dtype=jnp.bfloat16,
+        vmem_budget_bytes=64 << 20,
+    )
+    tile_64m_offline_int4 = quantized_matmul.default_quantized_matmul_blocks(
+        4096,
+        16384,
+        16384,
+        sc_size=512,
+        in_dtype=jnp.bfloat16,
+        out_dtype=jnp.bfloat16,
+        prequantize_rhs=True,
+        rhs_quant_dtype=jnp.int4,
+        vmem_budget_bytes=64 << 20,
+    )
+    self.assertEqual(tile_64m_online, (1024, 1024, 2048))
+    self.assertEqual(tile_64m_offline_int4, (512, 2048, 4096))
+
+    fp8_decode = quantized_matmul.default_quantized_matmul_blocks(
+        16,
+        16384,
+        16384,
+        sc_size=128,
+        in_dtype=jnp.bfloat16,
+        out_dtype=jnp.bfloat16,
+        prequantize_rhs=True,
+        rhs_quant_dtype=jnp.float8_e4m3fn,
+        vmem_budget_bytes=256 << 20,
+    )
+    int4_decode = quantized_matmul.default_quantized_matmul_blocks(
+        16,
+        16384,
+        16384,
+        sc_size=128,
+        in_dtype=jnp.bfloat16,
+        out_dtype=jnp.bfloat16,
+        prequantize_rhs=True,
+        rhs_quant_dtype=jnp.int4,
+        vmem_budget_bytes=256 << 20,
+    )
+    self.assertEqual(fp8_decode, (16, 1024, 16384))
+    self.assertEqual(int4_decode, (16, 2048, 16384))
+
+    # On 64 MiB VMEM, exact T(1, 128) w_scales sizing keeps full N=16384 for
+    # both dequantize=True and dequantize=False; a tighter 56 MiB budget
+    # discriminates the w_scales input-buffer term (8192 vs 16384).
+    for budget_bytes, expected_deq in (
+        (64 << 20, (16, 1024, 16384)),
+        (56 << 20, (16, 1024, 8192)),
+    ):
+      int4_deq = quantized_matmul.default_quantized_matmul_blocks(
+          16,
+          16384,
+          16384,
+          sc_size=128,
+          in_dtype=jnp.bfloat16,
+          out_dtype=jnp.bfloat16,
+          prequantize_rhs=True,
+          rhs_quant_dtype=jnp.int4,
+          dequantize=True,
+          vmem_budget_bytes=budget_bytes,
+      )
+      int4_nodeq = quantized_matmul.default_quantized_matmul_blocks(
+          16,
+          16384,
+          16384,
+          sc_size=128,
+          in_dtype=jnp.bfloat16,
+          out_dtype=jnp.bfloat16,
+          prequantize_rhs=True,
+          rhs_quant_dtype=jnp.int4,
+          dequantize=False,
+          vmem_budget_bytes=budget_bytes,
+      )
+      self.assertEqual(int4_deq, expected_deq)
+      self.assertEqual(int4_nodeq, (16, 1024, 16384))
+
+    # Decode min_steps stays capped by k // min_wide_k so N is not split on
+    # K=4096/8192, while short-K/ultra-wide-N and 8-16 MiB decode weights still
+    # pipeline across >= 4 grid steps.
+    decode_8k = quantized_matmul.default_quantized_matmul_blocks(
+        16,
+        8192,
+        8192,
+        sc_size=128,
+        in_dtype=jnp.bfloat16,
+        out_dtype=jnp.bfloat16,
+        prequantize_rhs=True,
+        rhs_quant_dtype=jnp.float8_e4m3fn,
+        vmem_budget_bytes=256 << 20,
+    )
+    self.assertEqual(decode_8k[2], 8192)
+    decode_m256 = quantized_matmul.default_quantized_matmul_blocks(
+        256,
+        4096,
+        4096,
+        sc_size=128,
+        in_dtype=jnp.bfloat16,
+        out_dtype=jnp.bfloat16,
+        prequantize_rhs=True,
+        rhs_quant_dtype=jnp.float8_e4m3fn,
+        vmem_budget_bytes=256 << 20,
+    )
+    self.assertEqual(decode_m256[2], 4096)
+    decode_4k = quantized_matmul.default_quantized_matmul_blocks(
+        16,
+        4096,
+        4096,
+        sc_size=128,
+        in_dtype=jnp.bfloat16,
+        out_dtype=jnp.bfloat16,
+        prequantize_rhs=True,
+        rhs_quant_dtype=jnp.float8_e4m3fn,
+        vmem_budget_bytes=256 << 20,
+    )
+    self.assertEqual(decode_4k, (16, 1024, 4096))
+    decode_wide_n = quantized_matmul.default_quantized_matmul_blocks(
+        16,
+        1024,
+        65536,
+        sc_size=128,
+        in_dtype=jnp.bfloat16,
+        out_dtype=jnp.bfloat16,
+        prequantize_rhs=True,
+        rhs_quant_dtype=jnp.float8_e4m3fn,
+        vmem_budget_bytes=256 << 20,
+    )
+    self.assertGreaterEqual(65536 // decode_wide_n[2], 4)
+
+    # Weight-offline prefill bounds inner unrolled bodies (<= 128) and block_k
+    # (<= 16 * mxu_col) to avoid IMEM bloat and single-window DMA stalls.
+    prefill_int4_b128 = quantized_matmul.default_quantized_matmul_blocks(
+        16384,
+        16384,
+        4096,
+        sc_size=128,
+        in_dtype=jnp.bfloat16,
+        out_dtype=jnp.bfloat16,
+        prequantize_rhs=True,
+        rhs_quant_dtype=jnp.int4,
+        vmem_budget_bytes=256 << 20,
+    )
+    self.assertEqual(prefill_int4_b128, (2048, 2048, 4096))
+    prefill_int4_b512 = quantized_matmul.default_quantized_matmul_blocks(
+        16384,
+        16384,
+        4096,
+        sc_size=512,
+        in_dtype=jnp.bfloat16,
+        out_dtype=jnp.bfloat16,
+        prequantize_rhs=True,
+        rhs_quant_dtype=jnp.int4,
+        vmem_budget_bytes=256 << 20,
+    )
+    self.assertEqual(prefill_int4_b512, (2048, 4096, 4096))
+    prefill_wide_n = quantized_matmul.default_quantized_matmul_blocks(
+        4096,
+        16384,
+        16384,
+        sc_size=128,
+        in_dtype=jnp.bfloat16,
+        out_dtype=jnp.bfloat16,
+        prequantize_rhs=True,
+        rhs_quant_dtype=jnp.int4,
+        vmem_budget_bytes=256 << 20,
+    )
+    self.assertEqual(prefill_wide_n, (1024, 1024, 16384))
+
+  def test_default_blocks_weight_offline_128_mxu(self):
+    """Verifies weight-offline decode boundary and max_k_tile on 128-wide MXU."""
+    self._mock_get_tpu_info.return_value = pltpu.get_tpu_info_for_chip(
+        pltpu.ChipVersion.TPU_V5E, 1
+    )
+    # On 128-wide MXUs, m=128 enters the m <= mxu_col decode branch (>= 4 K
+    # steps) while m=256 leaves it and is bounded by max_k_tile=2048.
+    decode_m128 = quantized_matmul.default_quantized_matmul_blocks(
+        128,
+        4096,
+        4096,
+        sc_size=512,
+        in_dtype=jnp.bfloat16,
+        out_dtype=jnp.bfloat16,
+        prequantize_rhs=True,
+        rhs_quant_dtype=jnp.float8_e4m3fn,
+        vmem_budget_bytes=256 << 20,
+    )
+    self.assertEqual(decode_m128, (128, 1024, 4096))
+
+    non_decode_m256 = quantized_matmul.default_quantized_matmul_blocks(
+        256,
+        4096,
+        4096,
+        sc_size=512,
+        in_dtype=jnp.bfloat16,
+        out_dtype=jnp.bfloat16,
+        prequantize_rhs=True,
+        rhs_quant_dtype=jnp.float8_e4m3fn,
+        vmem_budget_bytes=256 << 20,
+    )
+    self.assertEqual(non_decode_m256, (256, 2048, 4096))
+
+    # Prefill max_m_tile (8 * mxu_col) and max_k_tile (16 * mxu_col) halve
+    # relative to 256-wide MXUs ((1024, 2048, 4096) vs (2048, 4096, 4096)).
+    prefill_int4_b512 = quantized_matmul.default_quantized_matmul_blocks(
+        16384,
+        16384,
+        4096,
+        sc_size=512,
+        in_dtype=jnp.bfloat16,
+        out_dtype=jnp.bfloat16,
+        prequantize_rhs=True,
+        rhs_quant_dtype=jnp.int4,
+        vmem_budget_bytes=256 << 20,
+    )
+    self.assertEqual(prefill_int4_b512, (1024, 2048, 4096))
+
+  def test_validate_blocks_accounts_for_weight_offline_scales(self):
+    """Verifies compressed RHS, w_scales VMEM accounting, and dtype checks."""
+    # At 4 MiB VMEM (2.4 MiB usable), (128, 2048, 512) overflows in bf16 online
+    # (2.88 MiB single-buffered) while fitting in INT4 offline (1.41 MiB incl.
+    # T(1, 128) w_scales).
+    with self.assertRaisesRegex(ValueError, "exceeding usable budget"):
+      quantized_matmul.validate_quantized_matmul_blocks(
+          128,
+          2048,
+          512,
+          sc_size=128,
+          block_m=128,
+          block_k=2048,
+          block_n=512,
+          in_dtype=jnp.bfloat16,
+          out_dtype=jnp.bfloat16,
+          prequantize_rhs=False,
+          vmem_budget_bytes=4 << 20,
+      )
+    quantized_matmul.validate_quantized_matmul_blocks(
+        128,
+        2048,
+        512,
+        sc_size=128,
+        block_m=128,
+        block_k=2048,
+        block_n=512,
+        in_dtype=jnp.bfloat16,
+        out_dtype=jnp.bfloat16,
+        prequantize_rhs=True,
+        rhs_quant_dtype=jnp.int4,
+        vmem_budget_bytes=4 << 20,
+    )
+    # At 2,430,000 B VMEM (1,458,000 B usable), (128, 2048, 512) INT4 offline
+    # fits without w_scales (1,441,792 B, dequantize=False) and overflows with
+    # T(1, 128) w_scales (1,474,560 B, dequantize=True).
+    tight_budget = 2_430_000
+    quantized_matmul.validate_quantized_matmul_blocks(
+        128,
+        2048,
+        512,
+        sc_size=128,
+        block_m=128,
+        block_k=2048,
+        block_n=512,
+        in_dtype=jnp.bfloat16,
+        out_dtype=jnp.bfloat16,
+        prequantize_rhs=True,
+        rhs_quant_dtype=jnp.int4,
+        dequantize=False,
+        vmem_budget_bytes=tight_budget,
+    )
+    with self.assertRaisesRegex(ValueError, "exceeding usable budget"):
+      quantized_matmul.validate_quantized_matmul_blocks(
+          128,
+          2048,
+          512,
+          sc_size=128,
+          block_m=128,
+          block_k=2048,
+          block_n=512,
+          in_dtype=jnp.bfloat16,
+          out_dtype=jnp.bfloat16,
+          prequantize_rhs=True,
+          rhs_quant_dtype=jnp.int4,
+          dequantize=True,
+          vmem_budget_bytes=tight_budget,
+      )
+    with self.assertRaisesRegex(ValueError, "rhs_quant_dtype is required"):
+      quantized_matmul.validate_quantized_matmul_blocks(
+          128,
+          512,
+          256,
+          sc_size=128,
+          block_m=128,
+          block_k=256,
+          block_n=256,
+          in_dtype=jnp.bfloat16,
+          out_dtype=jnp.bfloat16,
+          prequantize_rhs=True,
+      )
+    with self.assertRaisesRegex(ValueError, "rhs_quant_dtype must be"):
+      quantized_matmul.default_quantized_matmul_blocks(
+          128,
+          512,
+          256,
+          sc_size=128,
+          in_dtype=jnp.bfloat16,
+          out_dtype=jnp.bfloat16,
+          prequantize_rhs=True,
+          rhs_quant_dtype=jnp.bfloat16,
+      )
+
   @parameterized.named_parameters(
       (
           "non_positive_block",
@@ -517,6 +833,7 @@ class QuantizedMatmulKernelTest(parameterized.TestCase):
       lhs: jax.Array,
       rhs: jax.Array,
       *,
+      rhs_input: jax.Array | None = None,
       sc_size: int = 128,
       block_m: int = 64,
       block_k: int = 256,
@@ -524,6 +841,8 @@ class QuantizedMatmulKernelTest(parameterized.TestCase):
       quant_dtype: jax.typing.DTypeLike = "float8_e4m3fn",
       rhs_quant_dtype: jax.typing.DTypeLike | None = None,
       out_dtype: jax.typing.DTypeLike = jnp.float32,
+      prequantize_rhs: bool = False,
+      w_scales: jax.Array | None = None,
       dynamic: bool = True,
       dequantize: bool = True,
       exact: bool = False,
@@ -531,7 +850,7 @@ class QuantizedMatmulKernelTest(parameterized.TestCase):
     """Asserts Pallas interpret output matches `_reference_subchannel_matmul`."""
     actual = quantized_matmul.quantized_matmul(
         lhs,
-        rhs,
+        rhs if rhs_input is None else rhs_input,
         sc_size=sc_size,
         block_m=block_m,
         block_k=block_k,
@@ -539,6 +858,8 @@ class QuantizedMatmulKernelTest(parameterized.TestCase):
         quant_dtype=quant_dtype,
         rhs_quant_dtype=rhs_quant_dtype,
         out_dtype=out_dtype,
+        prequantize_rhs=prequantize_rhs,
+        w_scales=w_scales,
         dynamic=dynamic,
         dequantize=dequantize,
         interpret=True,
@@ -622,18 +943,35 @@ class QuantizedMatmulKernelTest(parameterized.TestCase):
         dequantize=dequantize,
     )
 
-  def test_subchannel_kernel_multi_n_strip_matches_reference(self):
+  @parameterized.named_parameters(("online", False), ("weight_offline", True))
+  def test_subchannel_kernel_multi_n_strip_matches_reference(
+      self, prequantize_rhs
+  ):
     """Verifies steps_n == 2 multi-strip indexing matches pure-JAX reference."""
     key_a, key_b = jax.random.split(jax.random.PRNGKey(7))
     lhs = jax.random.normal(key_a, (128, 256), dtype=jnp.bfloat16)
     rhs = jax.random.normal(key_b, (256, 256), dtype=jnp.bfloat16)
+    if prequantize_rhs:
+      rhs_in, w_scales = quantized_matmul.quantize_subchannel(
+          rhs, sc_size=128, quant_dtype=jnp.int4
+      )
+    else:
+      rhs_in, w_scales = None, None
     with mock.patch.object(
         quantized_matmul,
         "_select_compute_tile_n",
         autospec=True,
         return_value=128,
     ):
-      self._assert_matches_reference(lhs, rhs, block_n=256)
+      self._assert_matches_reference(
+          lhs,
+          rhs,
+          rhs_input=rhs_in,
+          block_n=256,
+          rhs_quant_dtype="int4" if prequantize_rhs else None,
+          prequantize_rhs=prequantize_rhs,
+          w_scales=w_scales,
+      )
 
   def test_subchannel_kernel_float32_inputs_match_reference(self):
     """Verifies float32 inputs match the pure-JAX sub-channel reference."""
@@ -659,6 +997,130 @@ class QuantizedMatmulKernelTest(parameterized.TestCase):
     self._assert_matches_reference(
         lhs, rhs, rhs_quant_dtype="int4", dynamic=False
     )
+
+  @parameterized.named_parameters(
+      ("fp8_offline_dynamic_dequant", "float8_e4m3fn", None, True, True),
+      ("fp8_offline_static_dequant", "float8_e4m3fn", None, False, True),
+      ("fp8_offline_dynamic_no_dequant", "float8_e4m3fn", None, True, False),
+      ("e5m2_int4_offline_dynamic_dequant", "float8_e5m2", "int4", True, True),
+      ("fp8_int4_offline_static_dequant", "float8_e4m3fn", "int4", False, True),
+      ("int8_offline_dynamic_dequant", "int8", None, True, True),
+  )
+  def test_subchannel_weight_offline_kernel_matches_reference(
+      self, quant_dtype, rhs_quant_dtype, dynamic, dequantize
+  ):
+    """Verifies weight-offline sub-channel Pallas kernel matches reference."""
+    key_a, key_b = jax.random.split(jax.random.PRNGKey(42))
+    lhs = jax.random.normal(key_a, (128, 512), dtype=jnp.bfloat16)
+    rhs = jax.random.normal(key_b, (512, 256), dtype=jnp.bfloat16)
+    eff_rhs_q = quant_dtype if rhs_quant_dtype is None else rhs_quant_dtype
+    rhs_in, w_scales = quantized_matmul.quantize_subchannel(
+        rhs, sc_size=128, quant_dtype=eff_rhs_q, dynamic=dynamic
+    )
+    self._assert_matches_reference(
+        lhs,
+        rhs,
+        rhs_input=rhs_in,
+        quant_dtype=quant_dtype,
+        rhs_quant_dtype=rhs_quant_dtype,
+        prequantize_rhs=True,
+        w_scales=w_scales if dequantize else None,
+        dynamic=dynamic,
+        dequantize=dequantize,
+    )
+
+  @parameterized.named_parameters(("m1", 1), ("m4", 4), ("m16", 16))
+  def test_decode_small_m_weight_offline_parity(self, m):
+    """Verifies small decode batch sizes (M=1, 4, 16) match pure-JAX ref."""
+    key_a, key_b = jax.random.split(jax.random.PRNGKey(m))
+    lhs = jax.random.normal(key_a, (m, 512), dtype=jnp.bfloat16)
+    rhs = jax.random.normal(key_b, (512, 256), dtype=jnp.bfloat16)
+    q_rhs, w_scales = quantized_matmul.quantize_subchannel(
+        rhs, sc_size=128, quant_dtype=jnp.int4, dynamic=True
+    )
+    bm, _, bn = quantized_matmul.default_quantized_matmul_blocks(
+        m,
+        512,
+        256,
+        sc_size=128,
+        in_dtype=jnp.bfloat16,
+        out_dtype=jnp.bfloat16,
+        prequantize_rhs=True,
+        rhs_quant_dtype=jnp.int4,
+    )
+    # Use block_k=256 (num_k=2) to exercise multi-K accumulation on small M.
+    self._assert_matches_reference(
+        lhs,
+        rhs,
+        rhs_input=q_rhs,
+        block_m=bm,
+        block_k=256,
+        block_n=bn,
+        quant_dtype=jnp.float8_e4m3fn,
+        rhs_quant_dtype=jnp.int4,
+        prequantize_rhs=True,
+        w_scales=w_scales,
+    )
+
+  def test_quantize_subchannel_static_clipping_zeros_and_validation(self):
+    """Tests quantize_subchannel static clipping, zero input, and errors."""
+    zeros = jnp.zeros((256, 128), dtype=jnp.bfloat16)
+    q_z, sf_z = quantized_matmul.quantize_subchannel(
+        zeros, sc_size=128, quant_dtype=jnp.int4, dynamic=True
+    )
+    self.assertTrue(bool(jnp.all(q_z == 0)))
+    self.assertTrue(bool(jnp.all(jnp.isfinite(sf_z))))
+
+    f32_rhs = jax.random.normal(jax.random.PRNGKey(5), (256, 128), jnp.float32)
+    q_f32, sf_f32 = quantized_matmul.quantize_subchannel(
+        f32_rhs, sc_size=128, quant_dtype=jnp.float8_e4m3fn, dynamic=True
+    )
+    self.assertEqual(q_f32.shape, (256, 128))
+    self.assertEqual(q_f32.dtype, jnp.float8_e4m3fn)
+    self.assertEqual(sf_f32.shape, (2, 1, 128))
+    self.assertEqual(sf_f32.dtype, jnp.float32)
+    self.assertTrue(bool(jnp.all(jnp.isfinite(sf_f32))))
+
+    outliers = jnp.full((256, 128), 100.0, dtype=jnp.bfloat16)
+    q_st, sf_st = quantized_matmul.quantize_subchannel(
+        outliers, sc_size=128, quant_dtype=jnp.int4, dynamic=False
+    )
+    self.assertTrue(bool(jnp.all(q_st == 7)))
+    self.assertEqual(sf_st.dtype, jnp.float32)
+    self.assertEqual(sf_st.shape, (2, 1, 128))
+
+    with self.assertRaisesRegex(ValueError, "rhs must be 2D"):
+      quantized_matmul.quantize_subchannel(
+          jnp.ones((4, 128, 128), dtype=jnp.bfloat16),
+          sc_size=128,
+          quant_dtype=jnp.int4,
+      )
+    with self.assertRaisesRegex(
+        ValueError, "rhs dimensions .* must be positive"
+    ):
+      quantized_matmul.quantize_subchannel(
+          jnp.ones((256, 0), dtype=jnp.bfloat16),
+          sc_size=128,
+          quant_dtype=jnp.int4,
+      )
+    with self.assertRaisesRegex(ValueError, "rhs.dtype must be bfloat16"):
+      quantized_matmul.quantize_subchannel(
+          jnp.ones((256, 128), dtype=jnp.int32),
+          sc_size=128,
+          quant_dtype=jnp.int4,
+      )
+    with self.assertRaisesRegex(ValueError, "0 < sc_size < k"):
+      quantized_matmul.quantize_subchannel(
+          zeros, sc_size=256, quant_dtype=jnp.int4
+      )
+    with self.assertRaisesRegex(ValueError, "multiple of lanes=128"):
+      quantized_matmul.quantize_subchannel(
+          zeros, sc_size=64, quant_dtype=jnp.int4
+      )
+    with self.assertRaisesRegex(ValueError, "quant_dtype must be"):
+      quantized_matmul.quantize_subchannel(
+          zeros, sc_size=128, quant_dtype=jnp.uint8
+      )
 
   @parameterized.named_parameters(
       # Expected rel_l2 with non-uniform K-block scales: ~0.036, ~0.073,
@@ -843,6 +1305,116 @@ class QuantizedMatmulKernelTest(parameterized.TestCase):
           block_m=64,
           block_k=256,
           block_n=128,
+          interpret=True,
+      )
+
+  def test_weight_offline_w_scales_and_sc_size_validation(self):
+    """Tests sc_size=0 ordering and w_scales contract validation."""
+    lhs = jnp.ones((64, 256), dtype=jnp.bfloat16)
+    rhs_bf16 = jnp.ones((256, 128), dtype=jnp.bfloat16)
+    rhs_q, w_scales = quantized_matmul.quantize_subchannel(
+        rhs_bf16, sc_size=128, quant_dtype=jnp.int4
+    )
+
+    with self.assertRaisesRegex(ValueError, "0 < sc_size < k"):
+      quantized_matmul.quantized_matmul(
+          lhs,
+          rhs_q,
+          sc_size=0,
+          block_m=64,
+          block_k=256,
+          block_n=128,
+          quant_dtype=jnp.float8_e4m3fn,
+          rhs_quant_dtype=jnp.int4,
+          prequantize_rhs=True,
+          w_scales=w_scales,
+          dequantize=True,
+          interpret=True,
+      )
+    with self.assertRaisesRegex(ValueError, "w_scales must be None"):
+      quantized_matmul.quantized_matmul(
+          lhs,
+          rhs_bf16,
+          sc_size=128,
+          block_m=64,
+          block_k=256,
+          block_n=128,
+          w_scales=w_scales,
+          prequantize_rhs=False,
+          interpret=True,
+      )
+    with self.assertRaisesRegex(ValueError, "rhs.dtype .* must match"):
+      quantized_matmul.quantized_matmul(
+          lhs,
+          rhs_bf16,
+          sc_size=128,
+          block_m=64,
+          block_k=256,
+          block_n=128,
+          quant_dtype=jnp.float8_e4m3fn,
+          rhs_quant_dtype=jnp.int4,
+          prequantize_rhs=True,
+          w_scales=w_scales,
+          interpret=True,
+      )
+    with self.assertRaisesRegex(ValueError, "w_scales must have shape"):
+      quantized_matmul.quantized_matmul(
+          lhs,
+          rhs_q,
+          sc_size=128,
+          block_m=64,
+          block_k=256,
+          block_n=128,
+          quant_dtype=jnp.float8_e4m3fn,
+          rhs_quant_dtype=jnp.int4,
+          prequantize_rhs=True,
+          w_scales=None,
+          dequantize=True,
+          interpret=True,
+      )
+    with self.assertRaisesRegex(ValueError, "w_scales must have shape"):
+      quantized_matmul.quantized_matmul(
+          lhs,
+          rhs_q,
+          sc_size=128,
+          block_m=64,
+          block_k=256,
+          block_n=128,
+          quant_dtype=jnp.float8_e4m3fn,
+          rhs_quant_dtype=jnp.int4,
+          prequantize_rhs=True,
+          w_scales=w_scales.reshape(2, 128),
+          dequantize=True,
+          interpret=True,
+      )
+    with self.assertRaisesRegex(ValueError, "w_scales.dtype must be float32"):
+      quantized_matmul.quantized_matmul(
+          lhs,
+          rhs_q,
+          sc_size=128,
+          block_m=64,
+          block_k=256,
+          block_n=128,
+          quant_dtype=jnp.float8_e4m3fn,
+          rhs_quant_dtype=jnp.int4,
+          prequantize_rhs=True,
+          w_scales=w_scales.astype(jnp.bfloat16),
+          dequantize=True,
+          interpret=True,
+      )
+    with self.assertRaisesRegex(ValueError, "w_scales must be None"):
+      quantized_matmul.quantized_matmul(
+          lhs,
+          rhs_q,
+          sc_size=128,
+          block_m=64,
+          block_k=256,
+          block_n=128,
+          quant_dtype=jnp.float8_e4m3fn,
+          rhs_quant_dtype=jnp.int4,
+          prequantize_rhs=True,
+          w_scales=w_scales,
+          dequantize=False,
           interpret=True,
       )
 

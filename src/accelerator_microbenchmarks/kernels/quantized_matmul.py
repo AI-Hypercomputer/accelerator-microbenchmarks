@@ -29,6 +29,11 @@ _USABLE_VMEM_DENOMINATOR = 5
 # dot temporaries within the VMEM scratch headroom across TPU generations.
 _MAX_ACC_STRIP_MXU_BLOCKS = 16
 
+# Upper bound on statically unrolled inner `(steps_k * steps_n)` bodies in
+# weight-offline mode to prevent excessive MLIR/IMEM code size on compressed
+# RHS tiles with small `sc_size`.
+_MAX_UNROLLED_BODIES = 128
+
 # Shared quantization constants used by both Pallas kernels and per-channel
 # benchmark helpers.
 _DYNAMIC_AMAX_EPS = 1e-7
@@ -40,6 +45,12 @@ _SUPPORTED_LHS_QUANT_DTYPES = (
     jnp.dtype(jnp.float8_e4m3fn),
     jnp.dtype(jnp.float8_e5m2),
     jnp.dtype(jnp.int8),
+)
+_SUPPORTED_RHS_QUANT_DTYPES = (
+    jnp.dtype(jnp.float8_e4m3fn),
+    jnp.dtype(jnp.float8_e5m2),
+    jnp.dtype(jnp.int8),
+    jnp.dtype(jnp.int4),
 )
 
 
@@ -53,6 +64,44 @@ def _mxu_column_size() -> int:
   return pltpu.get_tpu_info().mxu_column_size
 
 
+def _w_scales_tile_bytes(
+    block_k: int,
+    block_n: int,
+    sc_size: int,
+    *,
+    tiling_shape: tuple[int, int] | None = None,
+) -> int:
+  """Returns the padded VMEM footprint of one `[steps_k, 1, block_n]` f32 tile."""
+  # XLA/Mosaic assigns match-dimension tiling `T(1, lanes)` (512 B per 128
+  # lanes) to 32-bit `[steps_k, 1, block_n]` buffers and rounds the span buffer
+  # up to one `(sublanes, lanes)` chunk (4 KiB).
+  sublanes, lanes = (
+      pltpu.Tiling.COMPACT.shape if tiling_shape is None else tiling_shape
+  )
+  span_bytes = max(1, block_k // sc_size) * pl.align_to(block_n, lanes) * 4
+  return pl.align_to(span_bytes, sublanes * lanes * 4)
+
+
+def _resolve_rhs_bits(
+    in_dtype: jax.typing.DTypeLike,
+    *,
+    prequantize_rhs: bool,
+    rhs_quant_dtype: jax.typing.DTypeLike | None,
+) -> int:
+  """Returns the HBM/VMEM element bitwidth of the RHS operand."""
+  if not prequantize_rhs:
+    return dtypes.get_dtype_bits(jnp.dtype(in_dtype))
+  if rhs_quant_dtype is None:
+    raise ValueError("rhs_quant_dtype is required when prequantize_rhs=True.")
+  rhs_dt = jnp.dtype(rhs_quant_dtype)
+  if rhs_dt not in _SUPPORTED_RHS_QUANT_DTYPES:
+    raise ValueError(
+        "rhs_quant_dtype must be float8_e4m3fn, float8_e5m2, int8, or int4,"
+        f" got {rhs_dt}."
+    )
+  return dtypes.get_dtype_bits(rhs_dt)
+
+
 def _estimate_vmem_bytes(
     m: int,
     k: int,
@@ -61,10 +110,12 @@ def _estimate_vmem_bytes(
     block_k: int,
     block_n: int,
     *,
+    sc_size: int,
     in_bits: int,
     rhs_bits: int,
     out_bits: int,
     acc_bits: int,
+    has_w_scales: bool,
     tiling_shape: tuple[int, int] | None = None,
 ) -> int:
   """Estimates explicit DMA buffer and accumulator VMEM bytes."""
@@ -83,7 +134,12 @@ def _estimate_vmem_bytes(
   acc_bytes = tiling.padded_tile_bytes(
       block_m, block_n, acc_bits, tiling_shape=tiling_shape
   )
-  return lhs_bytes + rhs_bytes + out_bytes + acc_bytes
+  scale_bytes = 0
+  if has_w_scales:
+    scale_bytes = rhs_bufs * _w_scales_tile_bytes(
+        block_k, block_n, sc_size, tiling_shape=tiling_shape
+    )
+  return lhs_bytes + rhs_bytes + out_bytes + acc_bytes + scale_bytes
 
 
 def check_tile_shapes(
@@ -178,6 +234,9 @@ def validate_quantized_matmul_blocks(
     in_dtype: jax.typing.DTypeLike,
     out_dtype: jax.typing.DTypeLike,
     acc_dtype: jax.typing.DTypeLike = jnp.float32,
+    prequantize_rhs: bool = False,
+    rhs_quant_dtype: jax.typing.DTypeLike | None = None,
+    dequantize: bool = True,
     vmem_budget_bytes: int | None = None,
 ) -> None:
   """Validates explicit `(block_m, block_k, block_n)` tile sizes.
@@ -191,9 +250,15 @@ def validate_quantized_matmul_blocks(
     block_m: Tile size along `M`.
     block_k: Tile size along `K`.
     block_n: Tile size along `N`.
-    in_dtype: Input operand element dtype.
+    in_dtype: Input activation element dtype.
     out_dtype: Output element dtype.
     acc_dtype: Accumulator scratch dtype.
+    prequantize_rhs: Whether `rhs` is pre-quantized in HBM (`True`) or quantized
+      on the fly (`False`).
+    rhs_quant_dtype: Required pre-quantized RHS dtype when
+      `prequantize_rhs=True`; ignored when `prequantize_rhs=False`.
+    dequantize: Whether pre-computed `w_scales` DMA buffers are streamed into
+      VMEM when `prequantize_rhs=True`.
     vmem_budget_bytes: Per-core VMEM capacity in bytes; defaults to hardware
       `vmem_capacity_bytes` when `None`.
 
@@ -225,6 +290,11 @@ def validate_quantized_matmul_blocks(
     )
   usable_vmem = (budget * _USABLE_VMEM_NUMERATOR) // _USABLE_VMEM_DENOMINATOR
   in_bits = dtypes.get_dtype_bits(jnp.dtype(in_dtype))
+  rhs_bits = _resolve_rhs_bits(
+      in_dtype,
+      prequantize_rhs=prequantize_rhs,
+      rhs_quant_dtype=rhs_quant_dtype,
+  )
   out_bits = dtypes.get_dtype_bits(jnp.dtype(out_dtype))
   acc_bits = dtypes.get_dtype_bits(jnp.dtype(acc_dtype))
   required_bytes = _estimate_vmem_bytes(
@@ -234,10 +304,12 @@ def validate_quantized_matmul_blocks(
       block_m,
       block_k,
       block_n,
+      sc_size=sc_size,
       in_bits=in_bits,
-      rhs_bits=in_bits,
+      rhs_bits=rhs_bits,
       out_bits=out_bits,
       acc_bits=acc_bits,
+      has_w_scales=prequantize_rhs and dequantize,
       tiling_shape=tiling_shape,
   )
   if required_bytes > usable_vmem:
@@ -258,21 +330,27 @@ def default_quantized_matmul_blocks(
     in_dtype: jax.typing.DTypeLike,
     out_dtype: jax.typing.DTypeLike,
     acc_dtype: jax.typing.DTypeLike = jnp.float32,
+    prequantize_rhs: bool = False,
+    rhs_quant_dtype: jax.typing.DTypeLike | None = None,
+    dequantize: bool = True,
     vmem_budget_bytes: int | None = None,
 ) -> tuple[int, int, int]:
   """Selects `(block_m, block_k, block_n)` from TPU hardware VMEM specs.
 
   Queries per-core `vmem_capacity_bytes` (e.g. `64 MiB` on TPU v7x, `128 MiB`
   on TPU v6e) and `mxu_column_size`, accounting for single-buffered stationary
-  full-matrix tiles, then ranks aligned dividing tiles that fit in usable VMEM
-  by:
+  full-matrix tiles and compressed pre-quantized RHS bitwidths, then ranks
+  aligned dividing tiles by:
     1. Sufficient MXU tile widths (`block_m >= 2 * mxu_col`, `block_k >= 4 *
-       mxu_col`, `block_n >= 4 * mxu_col` when matrix dimensions permit) and
+       mxu_col`, `block_n >= 4 * mxu_col` when matrix dimensions permit),
        `block_m <= 8 * mxu_col` to bound live in-kernel `float32` quantization
        and dot temporaries within the VMEM scratch headroom across TPU
-       generations.
-    2. Sufficient grid pipeline steps (`>= 4..8` on large tensors) so DMA
-       cold-fill and drain latencies overlap with compute.
+       generations, and (when `prequantize_rhs=True`) `block_k <= max(16 *
+       mxu_col, sc_size)` plus at most `_MAX_UNROLLED_BODIES` inner unrolled
+       bodies to avoid single-window cold-start stalls and excessive IMEM
+       unrolling.
+    2. Sufficient grid pipeline steps (`>= 4..16` on large tensors and decode)
+       so DMA cold-fill and drain latencies overlap with compute.
     3. Lowest combined HBM traffic and VPU re-quantization work across the grid.
     4. Largest `block_k`, largest output tile `block_m * block_n`, and balanced
        output aspect ratio.
@@ -283,9 +361,15 @@ def default_quantized_matmul_blocks(
     n: Columns of `rhs` and output.
     sc_size: Sub-channel quantization block size along `K` (`0 < sc_size < k`,
       multiple of TPU lane width `128`).
-    in_dtype: Input operand element dtype.
+    in_dtype: Input activation element dtype.
     out_dtype: Output element dtype.
     acc_dtype: Accumulator scratch dtype.
+    prequantize_rhs: Whether `rhs` is streamed pre-quantized from HBM (`True`)
+      or quantized on the fly (`False`).
+    rhs_quant_dtype: Required pre-quantized RHS dtype when
+      `prequantize_rhs=True`; ignored when `prequantize_rhs=False`.
+    dequantize: Whether pre-computed `w_scales` DMA buffers are streamed into
+      VMEM when `prequantize_rhs=True`.
     vmem_budget_bytes: Optional VMEM capacity override in bytes; defaults to
       `default_vmem_budget_bytes()` when `None`.
 
@@ -310,12 +394,19 @@ def default_quantized_matmul_blocks(
 
   mxu_col = _mxu_column_size()
   in_bits = dtypes.get_dtype_bits(jnp.dtype(in_dtype))
+  rhs_bits = _resolve_rhs_bits(
+      in_dtype,
+      prequantize_rhs=prequantize_rhs,
+      rhs_quant_dtype=rhs_quant_dtype,
+  )
   out_bits = dtypes.get_dtype_bits(jnp.dtype(out_dtype))
   acc_bits = dtypes.get_dtype_bits(jnp.dtype(acc_dtype))
+  has_w_scales = prequantize_rhs and dequantize
   usable_vmem = (budget * _USABLE_VMEM_NUMERATOR) // _USABLE_VMEM_DENOMINATOR
   max_m_tile = 8 * mxu_col
+  max_k_tile = max(16 * mxu_col, sc_size)
 
-  alg_io_bytes = (m * k * in_bits + k * n * in_bits + m * n * out_bits) // 8
+  alg_io_bytes = (m * k * in_bits + k * n * rhs_bits + m * n * out_bits) // 8
   full_vmem = _estimate_vmem_bytes(
       m,
       k,
@@ -323,23 +414,33 @@ def default_quantized_matmul_blocks(
       m,
       k,
       n,
+      sc_size=sc_size,
       in_bits=in_bits,
-      rhs_bits=in_bits,
+      rhs_bits=rhs_bits,
       out_bits=out_bits,
       acc_bits=acc_bits,
+      has_w_scales=has_w_scales,
       tiling_shape=tiling_shape,
   )
-  if (
+  min_wide_m = min(m, 2 * mxu_col)
+  min_wide_k = min(k, max(4 * mxu_col, sc_size))
+  min_wide_n = min(n, 4 * mxu_col)
+  # Cap decode thresholds in absolute bytes so 8-32 MiB weight-bound decode
+  # shapes still K-pipeline on large-VMEM chips where usable_vmem // 6 > 4 MiB.
+  decode_min_io = min(usable_vmem // 6, 4 << 20)
+  decode_deep_io = min(usable_vmem // 2, 32 << 20)
+  if prequantize_rhs and m <= mxu_col and alg_io_bytes >= decode_min_io:
+    target_steps = (
+        (8 if rhs_bits <= 4 else 16) if alg_io_bytes >= decode_deep_io else 4
+    )
+    min_steps = max(4, min(target_steps, k // min_wide_k))
+  elif (
       m <= max_m_tile
       and alg_io_bytes <= usable_vmem // 12
       and full_vmem <= usable_vmem
   ):
     return (m, k, n)
-
-  min_wide_m = min(m, 2 * mxu_col)
-  min_wide_k = min(k, max(4 * mxu_col, sc_size))
-  min_wide_n = min(n, 4 * mxu_col)
-  if alg_io_bytes >= usable_vmem:
+  elif alg_io_bytes >= usable_vmem:
     min_steps = 8
   elif alg_io_bytes >= usable_vmem // 6:
     min_steps = 4
@@ -358,8 +459,12 @@ def default_quantized_matmul_blocks(
           in_buffer_bytes = 2 * tiling.padded_tile_bytes(
               bm, bk, in_bits, tiling_shape=tiling_shape
           ) + 2 * tiling.padded_tile_bytes(
-              bk, bn, in_bits, tiling_shape=tiling_shape
+              bk, bn, rhs_bits, tiling_shape=tiling_shape
           )
+          if has_w_scales:
+            in_buffer_bytes += 2 * _w_scales_tile_bytes(
+                bk, bn, sc_size, tiling_shape=tiling_shape
+            )
           if in_buffer_bytes > usable_vmem // 2:
             continue
         vmem_bytes = _estimate_vmem_bytes(
@@ -369,10 +474,12 @@ def default_quantized_matmul_blocks(
             bm,
             bk,
             bn,
+            sc_size=sc_size,
             in_bits=in_bits,
-            rhs_bits=in_bits,
+            rhs_bits=rhs_bits,
             out_bits=out_bits,
             acc_bits=acc_bits,
+            has_w_scales=has_w_scales,
             tiling_shape=tiling_shape,
         )
         if vmem_bytes > usable_vmem:
@@ -385,21 +492,27 @@ def default_quantized_matmul_blocks(
             if (bm >= min_wide_m and bk >= min_wide_k and bn >= min_wide_n)
             else 0
         )
-        within_max_m = 1 if bm <= max_m_tile else 0
+        within_max_tiles = 1 if bm <= max_m_tile else 0
+        if within_max_tiles and prequantize_rhs:
+          compute_tile_n = _select_compute_tile_n(bm, bn, mxu_col=mxu_col)
+          unrolled_bodies = (bk // sc_size) * (bn // compute_tile_n)
+          if bk > max_k_tile or unrolled_bodies > _MAX_UNROLLED_BODIES:
+            within_max_tiles = 0
         has_enough_steps = 1 if total_steps >= min_steps else 0
 
         lhs_hbm_reads = 1 if gk == 1 else gn
         rhs_hbm_reads = 1 if (gk == 1 and gn == 1) else gm
         hbm_bits = (
             lhs_hbm_reads * m * k * in_bits
-            + rhs_hbm_reads * k * n * in_bits
+            + rhs_hbm_reads * k * n * rhs_bits
             + m * n * out_bits
         )
-        vpu_bits = gn * m * k * 32 + gm * k * n * 32
+        rhs_vpu_w = 0 if prequantize_rhs else 32
+        vpu_bits = gn * m * k * 32 + gm * k * n * rhs_vpu_w
         total_cost = hbm_bits + vpu_bits
         key = (
             has_wide,
-            within_max_m,
+            within_max_tiles,
             has_enough_steps,
             -total_cost,
             bk,
@@ -422,9 +535,12 @@ def default_quantized_matmul_blocks(
   )
 
 
-def _select_compute_tile_n(block_m: int, block_n: int) -> int:
+def _select_compute_tile_n(
+    block_m: int, block_n: int, *, mxu_col: int | None = None
+) -> int:
   """Selects an inner N strip width dividing `block_n` within strip capacity."""
-  mxu_col = _mxu_column_size()
+  if mxu_col is None:
+    mxu_col = _mxu_column_size()
   _, lanes = pltpu.Tiling.COMPACT.shape
   max_strip_elems = _MAX_ACC_STRIP_MXU_BLOCKS * mxu_col * mxu_col
   max_cols = max(mxu_col, max_strip_elems // max(1, block_m))
@@ -508,6 +624,55 @@ def quantize_tile(
   return q_tile, scale_f32
 
 
+def quantize_subchannel(
+    rhs: jax.Array,
+    *,
+    sc_size: int,
+    quant_dtype: jax.typing.DTypeLike,
+    dynamic: bool = True,
+) -> tuple[jax.Array, jax.Array]:
+  """Pre-quantizes a 2D RHS weight matrix `[K, N]` in sub-channels along `K`.
+
+  Args:
+    rhs: Unquantized 2D weight matrix `[K, N]` (`bfloat16` or `float32`).
+    sc_size: Sub-channel block size along `K` (`0 < sc_size < K`, multiple of
+      TPU lane width `128` dividing `K`).
+    quant_dtype: Target quantized RHS dtype (`float8_e4m3fn`, `float8_e5m2`,
+      `int8`, or `int4`).
+    dynamic: If `True`, computes per-subchannel `amax`; if `False`, uses fixed
+      clip bound `0.5 * Q_MAX` (`scale = 0.5`).
+
+  Returns:
+    Tuple `(q_rhs, w_scales)` where `q_rhs` has shape `[K, N]` in `quant_dtype`
+    and `w_scales` has shape `[K // sc_size, 1, N]` in `float32`.
+
+  Raises:
+    ValueError: If `rhs` shape/dtype, `sc_size`, or `quant_dtype` is invalid.
+  """
+  if rhs.ndim != 2:
+    raise ValueError(f"rhs must be 2D, got shape {rhs.shape}.")
+  if jnp.dtype(rhs.dtype) not in _SUPPORTED_FLOAT_DTYPES:
+    raise ValueError(f"rhs.dtype must be bfloat16 or float32, got {rhs.dtype}.")
+  k, n = rhs.shape
+  if k <= 0 or n <= 0:
+    raise ValueError(f"rhs dimensions ({k}, {n}) must be positive.")
+  sublanes, lanes = pltpu.Tiling.COMPACT.shape
+  check_tile_shapes(1, k, n, sc_size=sc_size, tiling_shape=(sublanes, lanes))
+  q_dt = jnp.dtype(quant_dtype)
+  if q_dt not in _SUPPORTED_RHS_QUANT_DTYPES:
+    raise ValueError(
+        "quant_dtype must be float8_e4m3fn, float8_e5m2, int8, or int4, got"
+        f" {q_dt}."
+    )
+  q_3d, w_scales = quantize_tile(
+      rhs.reshape(k // sc_size, sc_size, n),
+      q_dtype=q_dt,
+      reduce_axis=1,
+      dynamic=dynamic,
+  )
+  return q_3d.reshape(k, n), w_scales
+
+
 class _ValidatedOperands(NamedTuple):
   m: int
   k: int
@@ -556,6 +721,7 @@ def _validate_operands_and_dtypes(
     quant_dtype: jax.typing.DTypeLike,
     rhs_quant_dtype: jax.typing.DTypeLike | None,
     out_dtype: jax.typing.DTypeLike | None,
+    prequantize_rhs: bool,
 ) -> _ValidatedOperands:
   """Validates operand shapes and resolves input/quant/output dtypes."""
   if lhs.ndim != 2 or rhs.ndim != 2:
@@ -572,8 +738,6 @@ def _validate_operands_and_dtypes(
   in_dt = jnp.dtype(lhs.dtype)
   if in_dt not in _SUPPORTED_FLOAT_DTYPES:
     raise ValueError(f"lhs.dtype must be bfloat16 or float32, got {in_dt}.")
-  if jnp.dtype(rhs.dtype) != in_dt:
-    raise ValueError(f"rhs.dtype ({rhs.dtype}) must match lhs.dtype ({in_dt}).")
 
   lhs_q_dt = jnp.dtype(quant_dtype)
   rhs_q_dt = lhs_q_dt if rhs_quant_dtype is None else jnp.dtype(rhs_quant_dtype)
@@ -582,6 +746,17 @@ def _validate_operands_and_dtypes(
   out_dt = in_dt if out_dtype is None else jnp.dtype(out_dtype)
   if out_dt not in _SUPPORTED_FLOAT_DTYPES:
     raise ValueError(f"out_dtype must be bfloat16 or float32, got {out_dt}.")
+
+  if not prequantize_rhs:
+    if jnp.dtype(rhs.dtype) != in_dt:
+      raise ValueError(
+          f"rhs.dtype ({rhs.dtype}) must match lhs.dtype ({in_dt})."
+      )
+  elif jnp.dtype(rhs.dtype) != rhs_q_dt:
+    raise ValueError(
+        f"When prequantize_rhs=True, rhs.dtype ({rhs.dtype}) must match"
+        f" rhs_quant_dtype ({rhs_q_dt})."
+    )
 
   return _ValidatedOperands(
       m=m,
@@ -592,6 +767,35 @@ def _validate_operands_and_dtypes(
       rhs_quant_dtype=rhs_q_dt,
       out_dtype=out_dt,
   )
+
+
+def _validate_w_scales(
+    w_scales: jax.Array | None,
+    *,
+    k: int,
+    n: int,
+    sc_size: int,
+    prequantize_rhs: bool,
+    dequantize: bool,
+) -> None:
+  """Validates optional pre-computed RHS dequantization scales `w_scales`."""
+  if not prequantize_rhs:
+    if w_scales is not None:
+      raise ValueError("w_scales must be None when prequantize_rhs=False.")
+    return
+  if not dequantize:
+    if w_scales is not None:
+      raise ValueError("w_scales must be None when dequantize=False.")
+    return
+  expected_sf_shape = (k // sc_size, 1, n)
+  if w_scales is None or w_scales.shape != expected_sf_shape:
+    raise ValueError(
+        f"w_scales must have shape {expected_sf_shape} when"
+        " prequantize_rhs=True and dequantize=True, got"
+        f" {None if w_scales is None else w_scales.shape}."
+    )
+  if jnp.dtype(w_scales.dtype) != jnp.float32:
+    raise ValueError(f"w_scales.dtype must be float32, got {w_scales.dtype}.")
 
 
 def quantized_matmul(
@@ -605,23 +809,27 @@ def quantized_matmul(
     quant_dtype: jax.typing.DTypeLike = jnp.float8_e4m3fn,
     rhs_quant_dtype: jax.typing.DTypeLike | None = None,
     out_dtype: jax.typing.DTypeLike | None = None,
+    prequantize_rhs: bool = False,
+    w_scales: jax.Array | None = None,
     dynamic: bool = True,
     dequantize: bool = True,
     vmem_budget_bytes: int | None = None,
     interpret: bool = False,
 ) -> jax.Array:
-  """Fused Pallas kernel for on-the-fly sub-channel quantized GEMM.
+  """Fused Pallas kernel for online and weight-offline sub-channel GEMM.
 
   Streams `[block_m, block_k]` LHS tiles and `[block_k, block_n]` RHS tiles
   from HBM into VMEM, quantizes one `[block_m, sc_size]` LHS sub-channel block
-  at a time on the VPU, reuses it across N-strips on the MXU without
+  at a time on the VPU (and RHS when `prequantize_rhs=False`) without
   materializing quantized tensors or 3D reshapes in HBM, rescales with 1D
   left-associated broadcasts `(dot * sf_a) * sf_b`, and accumulates into VMEM
   `float32` scratch.
 
   Args:
     lhs: 2D unquantized activation matrix `[M, K]` (`bfloat16` or `float32`).
-    rhs: 2D unquantized weight matrix `[K, N]` matching `lhs.dtype`.
+    rhs: 2D weight matrix `[K, N]` (matching `lhs.dtype` when
+      `prequantize_rhs=False`, or pre-quantized in `rhs_quant_dtype` when
+      `prequantize_rhs=True`).
     sc_size: Sub-channel block size along `K` (`0 < sc_size < K`, multiple of
       `128` dividing `block_k`).
     block_m: Explicit tile size along `M` (must divide `M`).
@@ -634,6 +842,12 @@ def quantized_matmul(
       when `None`; may also be `int4` when `quant_dtype` is FP8 (`W4A8`).
     out_dtype: Output tensor dtype (`bfloat16` or `float32`); defaults to
       `lhs.dtype` when `None`.
+    prequantize_rhs: If `True` (weight-offline), streams pre-quantized `rhs`
+      directly from HBM; if `False`, quantizes `rhs` on the fly inside the
+      kernel.
+    w_scales: Pre-computed RHS dequantization scales of shape `[K // sc_size, 1,
+      N]` in `float32` when `prequantize_rhs=True` and `dequantize=True`; `None`
+      otherwise.
     dynamic: If `True`, computes per-subchannel `amax` on the fly; if `False`,
       applies static clip bound `0.5 * Q_MAX` (`scale = 0.5`).
     dequantize: If `True`, multiplies each sub-channel MXU dot product by its
@@ -646,8 +860,8 @@ def quantized_matmul(
     Output matrix `[M, N]` of dtype `out_dtype`.
 
   Raises:
-    ValueError: If operand shapes, dtypes, `sc_size`, or explicit block sizes
-      are invalid or exceed usable hardware VMEM.
+    ValueError: If operand shapes, dtypes, `w_scales`, `sc_size`, or explicit
+      block sizes are invalid or exceed usable hardware VMEM.
   """
   # 1. Validate operand shapes and resolve input/quant/output dtypes.
   operands = _validate_operands_and_dtypes(
@@ -656,9 +870,10 @@ def quantized_matmul(
       quant_dtype=quant_dtype,
       rhs_quant_dtype=rhs_quant_dtype,
       out_dtype=out_dtype,
+      prequantize_rhs=prequantize_rhs,
   )
 
-  # 2. Validate explicit tile sizes against shape alignment and hardware VMEM.
+  # 2. Validate explicit tile sizes against shape alignment, VMEM, and scales.
   budget = (
       default_vmem_budget_bytes()
       if vmem_budget_bytes is None
@@ -675,15 +890,27 @@ def quantized_matmul(
       in_dtype=operands.in_dtype,
       out_dtype=operands.out_dtype,
       acc_dtype=jnp.float32,
+      prequantize_rhs=prequantize_rhs,
+      rhs_quant_dtype=operands.rhs_quant_dtype,
+      dequantize=dequantize,
       vmem_budget_bytes=budget,
+  )
+  _validate_w_scales(
+      w_scales,
+      k=operands.k,
+      n=operands.n,
+      sc_size=sc_size,
+      prequantize_rhs=prequantize_rhs,
+      dequantize=dequantize,
   )
 
   # 3. Derive quantization bounds, MXU accumulator dtype, and grid/strip counts.
+  use_w_scales = prequantize_rhs and dequantize
   lhs_q_dt = operands.lhs_quant_dtype
   rhs_q_dt = operands.rhs_quant_dtype
   out_dt = operands.out_dtype
   lhs_q_max = dtypes.get_dtype_max(lhs_q_dt)
-  rhs_q_max = dtypes.get_dtype_max(rhs_q_dt)
+  rhs_q_max = 0.0 if prequantize_rhs else dtypes.get_dtype_max(rhs_q_dt)
   both_int = jnp.issubdtype(lhs_q_dt, jnp.integer) and jnp.issubdtype(
       rhs_q_dt, jnp.integer
   )
@@ -697,7 +924,7 @@ def quantized_matmul(
   steps_n = block_n // compute_tile_n
 
   # 4. Define the fused sub-channel Pallas TensorCore kernel.
-  def kernel(lhs_ref, rhs_ref, out_ref, acc_scratch):
+  def _body(lhs_ref, rhs_ref, w_scales_ref, out_ref, acc_scratch):
     i_k = pl.program_id(2)
 
     @pl.when(i_k == 0)
@@ -722,13 +949,19 @@ def quantized_matmul(
       )
       for j in range(steps_n):
         n_slice = pl.ds(j * compute_tile_n, compute_tile_n)
-        q_b, sf_b = quantize_tile(
-            rhs_ref[k_slice, n_slice],
-            q_dtype=rhs_q_dt,
-            q_max=rhs_q_max,
-            reduce_axis=0,
-            dynamic=dynamic,
-        )
+        if prequantize_rhs:
+          q_b = rhs_ref[k_slice, n_slice]
+          sf_b = (
+              w_scales_ref[s, :, n_slice] if w_scales_ref is not None else None
+          )
+        else:
+          q_b, sf_b = quantize_tile(
+              rhs_ref[k_slice, n_slice],
+              q_dtype=rhs_q_dt,
+              q_max=rhs_q_max,
+              reduce_axis=0,
+              dynamic=dynamic,
+          )
         dot = jax.lax.dot_general(
             q_a,
             q_b,
@@ -736,6 +969,7 @@ def quantized_matmul(
             preferred_element_type=dot_acc_dt,
         ).astype(jnp.float32)
         if dequantize:
+          assert sf_b is not None
           dot = (dot * sf_a) * sf_b
         acc_scratch[:, n_slice] = acc_scratch[:, n_slice] + dot
 
@@ -746,16 +980,35 @@ def quantized_matmul(
         out_ref[:, n_slice] = acc_scratch[:, n_slice].astype(out_dt)
 
   # 5. Launch pallas_call with HBM-pinned operands for MARKER XProf timing.
+  in_specs = [
+      pl.BlockSpec((block_m, block_k), lambda i, j, p: (i, p)),
+      pl.BlockSpec((block_k, block_n), lambda i, j, p: (p, j)),
+  ]
+  call_args = [
+      pltpu.with_memory_space_constraint(lhs, pltpu.HBM),
+      pltpu.with_memory_space_constraint(rhs, pltpu.HBM),
+  ]
+  if use_w_scales:
+    assert w_scales is not None
+    in_specs.append(
+        pl.BlockSpec((steps_k, 1, block_n), lambda i, j, p: (p, 0, j))
+    )
+    call_args.append(pltpu.with_memory_space_constraint(w_scales, pltpu.HBM))
+    kernel_fn = _body
+  else:
+
+    def _body_no_scales(lhs_ref, rhs_ref, out_ref, acc_scratch):
+      _body(lhs_ref, rhs_ref, None, out_ref, acc_scratch)
+
+    kernel_fn = _body_no_scales
+
   return pl.pallas_call(
-      kernel,
+      kernel_fn,
       # Pin output and inputs to HBM so all pipelined DMAs execute inside the
       # MARKER-scoped Pallas call for accurate XProf step timing.
       out_shape=pltpu.HBM((operands.m, operands.n), out_dt),
       grid=(num_m, num_n, num_k),
-      in_specs=[
-          pl.BlockSpec((block_m, block_k), lambda i, j, p: (i, p)),
-          pl.BlockSpec((block_k, block_n), lambda i, j, p: (p, j)),
-      ],
+      in_specs=in_specs,
       out_specs=pl.BlockSpec((block_m, block_n), lambda i, j, p: (i, j)),
       scratch_shapes=[pltpu.VMEM((block_m, block_n), jnp.float32)],
       compiler_params=pltpu.CompilerParams(
@@ -764,7 +1017,4 @@ def quantized_matmul(
       ),
       name="quantized_matmul",
       interpret=interpret,
-  )(
-      pltpu.with_memory_space_constraint(lhs, pltpu.HBM),
-      pltpu.with_memory_space_constraint(rhs, pltpu.HBM),
-  )
+  )(*call_args)
