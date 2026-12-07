@@ -7,6 +7,7 @@ benchmark:
     num_runs: 5
     dtype: bfloat16
     mesh_shape: 16x4x2
+    device_placement: id_sorted
   sweep:
     sharding_strategy: ["16x4x1", "16x4x2"]
-    matrix_dim: [8192, 16384, 32768]
+    matrix_dim: [8192, 16384, 32768, 65536]

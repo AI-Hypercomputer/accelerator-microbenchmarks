@@ -10,4 +10,4 @@ benchmark:
     device_placement: id_sorted
   sweep:
     sharding_strategy: ["4x2x1", "4x2x2"]
-    matrix_dim: [8192, 16384, 32768]
+    matrix_dim: [2048, 4096, 8192, 16384]

@@ -10,4 +10,4 @@ benchmark:
     mesh_shape: 16x16
     sharding_strategy: 16x16
   sweep:
-    matrix_dim: [131072, 262144, 524288]
+    matrix_dim: [32768, 65536, 131072, 262144]
