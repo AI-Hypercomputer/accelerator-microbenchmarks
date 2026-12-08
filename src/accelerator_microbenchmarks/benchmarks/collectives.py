@@ -18,6 +18,7 @@ import jax
 from jax import core
 from jax import ffi
 from jax.experimental import mesh_utils
+from jax.experimental import multihost_utils
 from jax.interpreters import mlir
 import jax.numpy as jnp
 import numpy as np
@@ -677,9 +678,26 @@ class DcnCollectiveBenchmark(
     return "dcn"
 
   def _op_scope(self) -> contextlib.AbstractContextManager[Any]:
-    # TODO(simonleesyuan): Check on hardware whether the MARKER scope is safe on
-    # DCN collectives; if so, drop this override so xprof timing works on DCN.
     return contextlib.nullcontext()
+
+  @property
+  def xprof_disable_host_tracer(self) -> bool:
+    return True
+
+  def match_xprof_op_fallback(self, event: dict[str, Any]) -> bool:
+    """Matches all on-device XLA HLO ops when MARKER metadata is stripped.
+
+    MegaScale cross-slice lowering strips `OpMetadata` (`tf_op`) and emits
+    topology- and shape-dependent HLO ops (`pad`, `send`, `recv`, `send-done`,
+    `recv-done`, `loop fusion`, `slice`, `data formatting`, etc.). Every
+    `XLA Ops` event carries a non-empty `hlo_category`, while `XLA TraceMe`
+    (`barrier-cores`), `XLA Modules`, `_counters_`, and `/host:CPU` events do
+    not.
+    """
+    if event.get("ph", "X") != "X":
+      return False
+    hlo_category = event.get("args", {}).get("hlo_category")
+    return isinstance(hlo_category, str) and bool(hlo_category.strip())
 
   def _get_replica_group_rank(self) -> int:
     """Returns the number of slices in one replica group."""
@@ -831,6 +849,21 @@ class DcnAllReduceBenchmark(
       ("xprof_bandwidth_per_host_gbps", report.format_2f),
   )
 
+  def setup(self):
+    if jax.process_count() >= 2 and self.config.min_duration_s != 0:
+      raise ValueError(
+          "Multihost iteration sync requires min_duration_s=0; "
+          "host-local stopping times can differ."
+      )
+    super().setup()
+
+  def post_run_processing(self, outputs: Any, run_index: int) -> None:
+    """Synchronizes hosts after each timed run to prevent step overlap."""
+    del outputs
+    if jax.process_count() >= 2:
+      # Runs outside t0..t1 in BaseRunExecutor and WindowedRunExecutor.
+      multihost_utils.sync_global_devices(f"{self.name}:measure:{run_index}")
+
   def _setup_jit_fn(self):
     sharding_axes = self._get_sharding_axes()
     op_fn = _REDUCE_OP_MAP[self._get_reduce_op()]
@@ -838,7 +871,8 @@ class DcnAllReduceBenchmark(
     @jax.jit
     def all_reduce_sharded(x):
       def f(a):
-        return op_fn(a, axis_name=sharding_axes)
+        with self._op_scope():
+          return op_fn(a, axis_name=sharding_axes)
 
       return jax.shard_map(
           f,

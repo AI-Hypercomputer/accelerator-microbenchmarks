@@ -14,6 +14,11 @@ MARKER = constants.MARKER
 # `thread_name` of the TPU trace line holding one event per module execution.
 _XLA_MODULES_THREAD_NAME = "XLA Modules"
 
+# `multihost_utils.sync_global_devices` jits JAX's private `_identity_fn`
+# (jax/experimental/multihost_utils.py); We don't want to benchmark it.
+# Therefore adding _SYNC_GLOBAL_DEVICES_STEP_PREFIX to filter out these events.
+_SYNC_GLOBAL_DEVICES_STEP_PREFIX = "jit__identity_fn"
+
 
 class TraceEvent(TypedDict, total=False):
   """One event of an XProf `.trace.json.gz` file (Chrome trace event format).
@@ -327,9 +332,11 @@ def _get_step_spans_by_pid(
   spans_by_pid: dict[int, list[tuple[float, float]]] = {}
   for e in events:
     pid = e.get("pid")
+    name = e.get("name", "")
     if (
         pid is not None
-        and e.get("name", "").startswith("jit_")
+        and name.startswith("jit_")
+        and not name.startswith(_SYNC_GLOBAL_DEVICES_STEP_PREFIX)
         and "ts" in e
         and "dur" in e
         and (

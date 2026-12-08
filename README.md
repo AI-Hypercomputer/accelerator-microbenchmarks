@@ -251,21 +251,29 @@ tpums benchmark run-config configs/sample_configs/parameter_sweep.yaml \
             scopes promote this default to `local_slowest_device`).
         - `local_slowest_device`: Selects the local device with the highest
             median kernel duration.
+        - `local_slowest_per_step`: Takes the slowest (maximum) kernel duration
+            across measured local devices on this host at each step.
         - `global_slowest_per_step`: Takes the slowest (maximum) kernel duration
             across all devices on all hosts at each step.
         - **Supported modes**: Multi-device TPU benchmarks (`gemm`, collectives,
-            compute ops, and multi-device `hbm` scopes) support all three.
+            compute ops, and multi-device `hbm` scopes) support all four.
             Single-device `hbm` scopes (`scope=device`, or `scope=chip` on
             single-die TPUs), `device_to_device` (whose owner host's series is
             broadcast to all hosts), and host-timed `host_to_device` and
             `device_to_host` support only `measured_device_or_first`. An
             unsupported mode fails at benchmark start with a `ValueError`.
         - **Choosing a mode**: `global_slowest_per_step` is intended for
-            collectives, where all devices finish each step together. For
-            independent per-device workloads (`gemm`, compute ops, multi-device
-            `hbm`), it takes a per-step maximum over unsynchronized devices,
-            which is an upper (tail) estimate; prefer `local_slowest_device`
-            there.
+            multi-host ICI collectives, where all devices finish each step
+            together and every host reports the same completion time. Canonical
+            multi-slice `dcn_all_reduce` configs default to
+            `local_slowest_per_step` (per-step max across each host's local
+            devices) because DCN runs independent per-coordinate host rings with
+            higher variance where a global per-step max under-reports typical
+            host bandwidth (`global_slowest_per_step` remains supported when a
+            single cluster-wide worst-step headline is desired). For independent
+            per-device workloads (`gemm`, compute ops, multi-device `hbm`),
+            per-step maxima over unsynchronized devices give an upper (tail)
+            estimate; prefer `local_slowest_device` there.
 - **Report Output, Compiler Flags & Hardware Selection**:
     - **`--output_dir <path>`**: Directory to save `summary.csv` and
         `detailed.json` (defaults to `results/`).
@@ -318,7 +326,8 @@ Configuration files define a top-level `benchmark:` mapping containing:
     hardware trace collection and device timing analysis.
 - **`xprof_device_timing_aggregation:`** *(optional)* — Device timing
     aggregation mode when `xprof_timing: true` (`measured_device_or_first`
-    [default], `local_slowest_device`, or `global_slowest_per_step`).
+    [default], `local_slowest_device`, `local_slowest_per_step`, or
+    `global_slowest_per_step`).
 - **`standalone_host_init:`** *(optional)* — Boolean (`true` / `false`, default
     `false`) to initialize this host standalone inside a multi-host topology for
     node-local diagnostics (see
@@ -575,7 +584,7 @@ TPUMS records primary performance metrics across both timing domains:
 | **Latency (`ms`)** | `wall_clock_p50_ms`<br>*(+ `p90`, `avg`, `std`)* | `xprof_p50_ms`<br>*(+ `p90`, `avg`, `std`)* | Execution duration across timed iterations (`p50` median, `p90`, mean, and standard deviation). |
 | **Compute Throughput (`TFLOPS`)** | `wall_clock_tflops_per_chip`<br>`wall_clock_tflops_per_device` | `xprof_tflops_per_chip`<br>`xprof_tflops_per_device` | Achieved compute throughput per physical TPU chip or per logical device ($$10^{12}$$ FLOPS). |
 | **Bandwidth (`GB/s`)** | `wall_clock_bandwidth_per_chip_gb_s`<br>`wall_clock_bandwidth_per_device_gb_s`<br>`wall_clock_bandwidth_per_host_gb_s`<br>`wall_clock_hbm_bandwidth_per_device_gb_s` | `xprof_bandwidth_per_chip_gb_s`<br>`xprof_bandwidth_per_device_gb_s`<br>`xprof_bandwidth_per_host_gb_s`<br>`xprof_hbm_bandwidth_per_device_gb_s` | Achieved HBM, PCIe, ICI link, or collective bus bandwidth per chip, per device, or per host ($$10^9$$ bytes/sec); `*_hbm_bandwidth_per_device_gb_s` is modeled per-device HBM bandwidth emitted in `summary.csv` and `detailed.json` for compute-roofline benchmarks. |
-| **DCN Bandwidth (`Gbit/s`)** | `wall_clock_bandwidth_per_host_gbps` | *(not populated)* | Cross-slice DCN collective bus bandwidth per host in decimal gigabits/sec ($$10^9$$ bits/sec; `dcn_all_reduce`, `dcn_all_to_all`). |
+| **DCN Bandwidth (`Gbit/s`)** | `wall_clock_bandwidth_per_host_gbps` | `xprof_bandwidth_per_host_gbps` | Cross-slice DCN collective bus bandwidth per host in decimal gigabits/sec ($$10^9$$ bits/sec; canonical `dcn_all_reduce` configs set `xprof_timing: true`, while `dcn_all_to_all` keeps `xprof_timing: false`). |
 | **Compute & HBM Utilization (`%`)** | `wall_clock_compute_utilization_pct`<br>`wall_clock_hbm_utilization_pct` | `xprof_compute_utilization_pct`<br>`xprof_hbm_utilization_pct` | Achieved compute throughput (`%` of `peak_tflops_per_device`) and effective HBM bandwidth (`%` of `peak_hbm_bw_per_device_gb_s`, using modeled bytes) utilization; emitted in `summary.csv` and `detailed.json` for compute-roofline benchmarks, and never clamped above `100%`. |
 | **Roofline Efficiency (`%`)** | `wall_clock_compute_roofline_efficiency_pct`<br>`wall_clock_memory_roofline_efficiency_pct`<br>`wall_clock_ici_roofline_efficiency_pct`<br>`wall_clock_roofline_efficiency_pct` | `xprof_compute_roofline_efficiency_pct`<br>`xprof_memory_roofline_efficiency_pct`<br>`xprof_ici_roofline_efficiency_pct`<br>`xprof_roofline_efficiency_pct` | Achieved compute, memory, ICI (`all_to_all` only), or host link (`host_to_device` / `device_to_host`: PCIe) performance as a percentage of the hardware's theoretical peak (equals $$\max(\text{compute\_util}, \text{hbm\_util})$$ for compute-roofline benchmarks). |
 
@@ -605,9 +614,10 @@ benchmark parameters, and platform metadata**:
             `xprof_*` metrics.
         - **`measured_device`**: The device behind that series, as
             `process_{process_index}/TPU:{local_hardware_id}`. It is `null` when
-            no XProf data was parsed, for `global_slowest_per_step` (which takes
-            the per-step maximum across all devices), and for host-side timing
-            (`host_to_device` and `device_to_host`).
+            no XProf data was parsed, for `local_slowest_per_step` and
+            `global_slowest_per_step` (which take a per-step maximum across
+            devices), and for host-side timing (`host_to_device` and
+            `device_to_host`).
         - **`metrics_per_local_device`**: XProf latency summary (`p50_ms`,
             `avg_ms`, `p90_ms`, `std_ms`) of each local device in
             `get_devices_to_measure()` (all local devices by default, or the

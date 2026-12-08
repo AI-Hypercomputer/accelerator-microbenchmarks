@@ -806,6 +806,16 @@ class BaseBenchmark(Generic[TConfig], abc.ABC):
     return False
 
   @property
+  def xprof_disable_host_tracer(self) -> bool:
+    """Whether `jax.profiler.trace` should set `host_tracer_level = 0`.
+
+    Default is False so standard benchmarks retain host trace events.
+    `DcnCollectiveBenchmark` overrides this to True because MegaScale
+    host-driven collectives emit millions of host `TraceMe` events per run.
+    """
+    return False
+
+  @property
   def supported_device_timing_aggregations(
       self,
   ) -> frozenset[constants.XprofDeviceTimingAggregation]:

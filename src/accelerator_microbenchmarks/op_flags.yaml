@@ -27,6 +27,10 @@ dcn_all_reduce:
     - "--xla_tpu_enable_data_parallel_all_reduce_opt=true"
     - "--megascale_max_reduction_shard_size=16777216"
     - "--xla_tpu_use_megascale_host_reduction=false"
+    # MegaScale's graph profiler (on by default) adds dense host events to
+    # XProf traces and slows profiled runs; disable it so the bandwidth 
+    # while xprof_timing is turned on matches the non-profiled baseline.
+    - "--enable_megascale_profiler=false"
     - "--megascale_grpc_premap_memory_bytes=137438953472"
   env:
     GLIBC_TUNABLES: "glibc.pthread.rseq=0"

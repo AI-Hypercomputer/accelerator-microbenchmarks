@@ -858,6 +858,11 @@ benchmark:
           "local_slowest_device",
       ),
       (
+          "local_slowest_per_step",
+          "xprof_device_timing_aggregation: local_slowest_per_step\n",
+          "local_slowest_per_step",
+      ),
+      (
           "global_slowest_per_step",
           "xprof_device_timing_aggregation: global_slowest_per_step\n",
           "global_slowest_per_step",
@@ -964,7 +969,7 @@ benchmark:
       DummyPulseParams(min_duration_s=10.0, idle_s=-0.1)
 
   def test_collective_configs_xprof_device_timing_aggregation(self):
-    """Verifies collective configs set global_slowest_per_step on multi-host and None on single-host."""
+    """Verifies collective configs set global_slowest_per_step on multi-host ICI, local_slowest_per_step on DCN all-reduce, and None on single-host ICI."""
     configs_root = os.path.normpath(
         os.path.join(os.path.dirname(__file__), "..", "configs")
     )
@@ -989,12 +994,24 @@ benchmark:
         ),
         ("tpu7x", ("2x2x1",), tpu7x_collectives, None),
         (
+            "tpu7x",
+            ("2x2x1",),
+            ("dcn_all_reduce.yaml",),
+            constants.XprofDeviceTimingAggregation.LOCAL_SLOWEST_PER_STEP,
+        ),
+        (
             "v6e",
             ("2x4", "4x4", "4x8", "8x8", "8x16", "16x16"),
             v6e_collectives,
             constants.XprofDeviceTimingAggregation.GLOBAL_SLOWEST_PER_STEP,
         ),
         ("v6e", ("2x2",), v6e_collectives, None),
+        (
+            "v6e",
+            ("2x2",),
+            ("dcn_all_reduce.yaml",),
+            constants.XprofDeviceTimingAggregation.LOCAL_SLOWEST_PER_STEP,
+        ),
     )
     for platform_dir, topologies, filenames, expected_mode in suites:
       for topo in topologies:

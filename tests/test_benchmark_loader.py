@@ -175,6 +175,11 @@ class BenchmarkLoaderTest(absltest.TestCase):
             single_mode_only if name in single_mode_benchmarks else all_modes
         )
         self.assertEqual(bm.supported_device_timing_aggregations, expected)
+        self.assertFalse(
+            bm.xprof_disable_host_tracer and bm.xprof_target_host_cpu,
+            f"Benchmark '{name}' cannot set both xprof_disable_host_tracer and"
+            " xprof_target_host_cpu.",
+        )
 
   def test_benchmarks_without_ici(self):
     """Verify only the expected benchmarks opt out of `requires_ici`."""

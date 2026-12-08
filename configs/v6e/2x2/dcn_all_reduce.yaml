@@ -1,6 +1,7 @@
 benchmark:
   name: dcn_all_reduce
-  xprof_timing: false
+  xprof_timing: true
+  xprof_device_timing_aggregation: local_slowest_per_step
   params:
     warmup_tries: 20
     num_runs: 300

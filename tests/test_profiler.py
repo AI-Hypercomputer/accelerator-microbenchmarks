@@ -164,6 +164,23 @@ class ProfilerTest(absltest.TestCase):
     spans = profiler._get_step_spans_by_pid(events)  # pylint: disable=protected-access
     self.assertEqual(spans, {1: [(1000.0, 1500.0)]})
 
+  def test_load_xprof_trace_excludes_sync_global_devices_steps(self):
+    """Verifies `jit__identity_fn` barrier spans are excluded by default."""
+    trace_dir = self._write_trace([
+        {"pid": 1, "name": "process_name", "args": {"name": "/device:TPU:0"}},
+        {"pid": 1, "name": "jit__identity_fn", "ts": 100, "dur": 50},
+        {"pid": 1, "name": "all-reduce", "ph": "X", "ts": 110, "dur": 20},
+        {"pid": 1, "name": "jit__identity_fn(12345)", "ts": 500, "dur": 40},
+        {"pid": 1, "name": "all-reduce", "ph": "X", "ts": 510, "dur": 15},
+        {"pid": 1, "name": "jit_all_reduce_sharded", "ts": 1000, "dur": 500},
+        {"pid": 1, "name": "all-reduce", "ph": "X", "ts": 1100, "dur": 300},
+    ])
+    is_op = lambda e: e.get("name") == "all-reduce"
+    trace = profiler.load_xprof_trace(trace_dir, is_op)
+    self.assertIsNotNone(trace)
+    self.assertEqual(trace.step_spans_by_pid, {1: [(1000.0, 1500.0)]})
+    self.assertEqual(trace.device_step_durations_ms(0), [0.3])
+
   @mock.patch.object(os, "walk")
   def test_parse_xprof_durations_no_trace(self, mock_walk):
     """Test parse_xprof_durations when no trace file is found."""

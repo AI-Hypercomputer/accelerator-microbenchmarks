@@ -25,6 +25,7 @@ from accelerator_microbenchmarks.core import report
 from accelerator_microbenchmarks.core import system
 from accelerator_microbenchmarks.tests import test_report_utils
 import jax
+from jax.experimental import multihost_utils
 import jax.numpy as jnp
 import numpy as np
 
@@ -1691,8 +1692,8 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
     ):
       _setup_on_dcn_mesh(dcn_bm, num_slices=5)
 
-  def test_all_to_all_op_scope_by_topology(self):
-    """Verify ICI all-to-all lowers inside MARKER and DCN all-to-all does not."""
+  def test_all_to_all_and_dcn_all_reduce_op_scope_by_topology(self):
+    """Verify ICI all-to-all lowers inside MARKER and DCN collectives do not."""
     ici_bm = collectives.AllToAllBenchmark(
         config=collectives.IciCollectivesParams(matrix_dim=64, dtype="float32"),
         hardware_spec=system.TPU7X_HARDWARE_SPEC,
@@ -1705,15 +1706,354 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
         ici_bm._jit_fn.lower(ici_x).as_text(debug_info=True),  # pylint: disable=protected-access
     )
 
-    dcn_bm = collectives.DcnAllToAllBenchmark(
+    dcn_a2a_bm = collectives.DcnAllToAllBenchmark(
         config=collectives.DcnCollectivesParams(matrix_dim=64, dtype="float32"),
         hardware_spec=system.TPU7X_HARDWARE_SPEC,
     )
-    _setup_on_dcn_mesh(dcn_bm, num_slices=2)
-    (dcn_x,) = dcn_bm.generate_inputs()
+    _setup_on_dcn_mesh(dcn_a2a_bm, num_slices=2)
+    (dcn_a2a_x,) = dcn_a2a_bm.generate_inputs()
     self.assertNotIn(
         constants.MARKER,
-        dcn_bm._jit_fn.lower(dcn_x).as_text(debug_info=True),  # pylint: disable=protected-access
+        dcn_a2a_bm._jit_fn.lower(dcn_a2a_x).as_text(debug_info=True),  # pylint: disable=protected-access
+    )
+
+    dcn_ar_bm = collectives.DcnAllReduceBenchmark(
+        config=collectives.DcnAllReduceParams(matrix_dim=64, dtype="float32"),
+        hardware_spec=system.TPU7X_HARDWARE_SPEC,
+    )
+    _setup_on_dcn_mesh(dcn_ar_bm, num_slices=2)
+    (dcn_ar_x,) = dcn_ar_bm.generate_inputs()
+    self.assertNotIn(
+        constants.MARKER,
+        dcn_ar_bm._jit_fn.lower(dcn_ar_x).as_text(debug_info=True),  # pylint: disable=protected-access
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="host_send",
+          event={
+              "name": "send",
+              "ph": "X",
+              "args": {"hlo_category": "host send", "sf": 1},
+          },
+          expected=True,
+      ),
+      dict(
+          testcase_name="host_recv",
+          event={
+              "name": "recv.1",
+              "ph": "X",
+              "args": {"hlo_category": "host recv", "sf": 1},
+          },
+          expected=True,
+      ),
+      dict(
+          testcase_name="host_send_done",
+          event={
+              "name": "send-done",
+              "ph": "X",
+              "args": {
+                  "group_id": 133,
+                  "hlo_category": "host send-done",
+                  "bytes_accessed": 24,
+                  "device_offset_ps": 103782804193277,
+                  "device_duration_ps": 161012655462,
+                  "sf": 1,
+              },
+          },
+          expected=True,
+      ),
+      dict(
+          testcase_name="host_recv_done",
+          event={
+              "name": "recv-done.1",
+              "ph": "X",
+              "args": {
+                  "group_id": 133,
+                  "hlo_category": "host recv-done",
+                  "bytes_accessed": 4294967296,
+                  "device_offset_ps": 104219147405762,
+                  "device_duration_ps": 312088012005,
+                  "sf": 1,
+              },
+          },
+          expected=True,
+      ),
+      dict(
+          testcase_name="slice_add_loop_fusion",
+          event={
+              "name": "slice_add_fusion",
+              "ph": "X",
+              "args": {
+                  "group_id": 133,
+                  "hlo_category": "loop fusion",
+                  "model_flops": 1073741824,
+                  "device_offset_ps": 104175604421369,
+                  "device_duration_ps": 1996888355,
+                  "sf": 1,
+              },
+          },
+          expected=True,
+      ),
+      dict(
+          testcase_name="async_send_start_included",
+          event={
+              "name": "send-start",
+              "ph": "X",
+              "args": {"hlo_category": "host send"},
+          },
+          expected=True,
+      ),
+      dict(
+          testcase_name="async_recv_start_included",
+          event={
+              "name": "recv-start",
+              "ph": "X",
+              "args": {"hlo_category": "host recv"},
+          },
+          expected=True,
+      ),
+      dict(
+          testcase_name="data_formatting_copy_included",
+          event={
+              "name": "copy.3",
+              "ph": "X",
+              "args": {"hlo_category": "data formatting"},
+          },
+          expected=True,
+      ),
+      dict(
+          testcase_name="pad_included",
+          event={"name": "pad", "ph": "X", "args": {"hlo_category": "pad"}},
+          expected=True,
+      ),
+      dict(
+          testcase_name="slice_included",
+          event={"name": "slice", "ph": "X", "args": {"hlo_category": "slice"}},
+          expected=True,
+      ),
+      dict(
+          testcase_name="future_hlo_op_included",
+          event={
+              "name": "dynamic-slice",
+              "ph": "X",
+              "args": {"hlo_category": "dynamic-slice"},
+          },
+          expected=True,
+      ),
+      dict(
+          testcase_name="barrier_cores_excluded",
+          event={"name": "barrier-cores", "ph": "X", "args": {}},
+          expected=False,
+      ),
+      dict(
+          testcase_name="xla_module_excluded",
+          event={
+              "name": "jit_all_reduce_sharded(1)",
+              "ph": "X",
+              "args": {"core_type": "0"},
+          },
+          expected=False,
+      ),
+      dict(
+          testcase_name="metadata_event_excluded",
+          event={
+              "name": "thread_name",
+              "ph": "M",
+              "args": {"hlo_category": "host send"},
+          },
+          expected=False,
+      ),
+      dict(
+          testcase_name="empty_hlo_category_excluded",
+          event={"name": "unknown", "ph": "X", "args": {"hlo_category": "  "}},
+          expected=False,
+      ),
+  )
+  def test_dcn_match_xprof_op_fallback(self, event, expected):
+    """Verify fallback matcher includes all on-device XLA HLO ops and excludes TraceMe/metadata."""
+    bm = collectives.DcnAllReduceBenchmark(
+        config=collectives.DcnAllReduceParams(),
+        hardware_spec=system.TPU7X_HARDWARE_SPEC,
+    )
+    self.assertEqual(bm.match_xprof_op_fallback(event), expected)
+
+  def test_dcn_all_reduce_post_run_processing_syncs_multihost_only(self):
+    """Verify post_run_processing calls sync_global_devices only on multihost."""
+    bm = collectives.DcnAllReduceBenchmark(
+        config=collectives.DcnAllReduceParams(),
+        hardware_spec=system.TPU7X_HARDWARE_SPEC,
+    )
+    with (
+        mock.patch.object(jax, "process_count", return_value=2),
+        mock.patch.object(multihost_utils, "sync_global_devices") as mock_sync,
+    ):
+      bm.post_run_processing(outputs=None, run_index=3)
+    mock_sync.assert_called_once_with("DcnAllReduceBenchmark:measure:3")
+
+    with (
+        mock.patch.object(jax, "process_count", return_value=1),
+        mock.patch.object(multihost_utils, "sync_global_devices") as mock_sync,
+    ):
+      bm.post_run_processing(outputs=None, run_index=3)
+    mock_sync.assert_not_called()
+
+  def test_dcn_all_reduce_setup_rejects_nonzero_min_duration_multihost(self):
+    """Verify multihost setup rejects min_duration_s != 0 to avoid deadlocks."""
+    bm = collectives.DcnAllReduceBenchmark(
+        config=collectives.DcnAllReduceParams(min_duration_s=1.0),
+        hardware_spec=system.TPU7X_HARDWARE_SPEC,
+    )
+    with mock.patch.object(jax, "process_count", return_value=2):
+      with self.assertRaisesRegex(ValueError, "min_duration_s=0"):
+        bm.setup()
+
+    with (
+        mock.patch.object(jax, "process_count", return_value=1),
+        mock.patch.object(
+            collectives.BaseCollectiveBenchmark, "setup"
+        ) as mock_super_setup,
+    ):
+      bm.setup()
+    mock_super_setup.assert_called_once_with()
+
+  def test_dcn_all_reduce_xprof_fallback_and_global_slowest_per_step(self):
+    """Verify DCN XProf fallback and global_slowest_per_step end-to-end."""
+    trace_dir = self.create_tempdir().full_path
+    trace_path = os.path.join(trace_dir, "dcn_host0.trace.json.gz")
+
+    def _x_event(
+        pid: int,
+        tid: int,
+        name: str,
+        start_ms: float,
+        dur_ms: float,
+        hlo_category: str | None = None,
+    ) -> dict[str, Any]:
+      args: dict[str, Any] = {
+          "device_offset_ps": int(round(start_ms * 1_000_000_000)),
+          "device_duration_ps": int(round(dur_ms * 1_000_000_000)),
+      }
+      if hlo_category is not None:
+        args["hlo_category"] = hlo_category
+      return {
+          "ph": "X",
+          "pid": pid,
+          "tid": tid,
+          "name": name,
+          "ts": start_ms * 1000.0,
+          "dur": dur_ms * 1000.0,
+          "args": args,
+      }
+
+    # 2 local devices (/device:TPU:0 -> pid 3, /device:TPU:1 -> pid 4), 2 steps:
+    # Step 0: barrier-cores excluded; pad..slice (103 ms) on TPU:0,
+    #         send..copy.3 (82 ms) on TPU:1 -> local max 103 ms.
+    # Step 1: barrier-cores excluded; send..copy.3 (72 ms) on TPU:0,
+    #         send-start..copy.3 (122 ms) on TPU:1 -> local max 122 ms.
+    # Remote slice (host 1) local maxima = [90 ms, 130 ms] ->
+    # global_slowest_per_step = [103 ms, 130 ms] (p50 = 116.5 ms).
+    trace_events = [
+        {
+            "ph": "M",
+            "pid": 3,
+            "name": "process_name",
+            "args": {"name": "/device:TPU:0"},
+        },
+        {
+            "ph": "M",
+            "pid": 4,
+            "name": "process_name",
+            "args": {"name": "/device:TPU:1"},
+        },
+        # Step 0 on TPU:0 (pid 3): 1 ms barrier-cores (excluded) + 103 ms
+        # XLA Ops (pad..slice)
+        _x_event(3, 2, "jit_all_reduce_sharded(1)", 9.0, 104.0),
+        _x_event(3, 7, "barrier-cores", 9.0, 1.0),
+        _x_event(3, 3, "pad", 10.0, 2.0, "pad"),
+        _x_event(3, 3, "send", 12.0, 0.0, "host send"),
+        _x_event(3, 3, "recv-done", 20.0, 40.0, "host recv-done"),
+        _x_event(3, 3, "slice_add_fusion", 60.0, 2.0, "loop fusion"),
+        _x_event(3, 3, "recv-done.1", 62.0, 49.0, "host recv-done"),
+        _x_event(3, 3, "slice", 111.0, 2.0, "slice"),
+        # Step 0 on TPU:1 (pid 4): 1 ms barrier-cores (excluded) + 82 ms
+        # XLA Ops (send..copy.3)
+        _x_event(4, 2, "jit_all_reduce_sharded(1)", 9.0, 83.0),
+        _x_event(4, 7, "barrier-cores", 9.0, 1.0),
+        _x_event(4, 3, "send", 10.0, 0.0, "host send"),
+        _x_event(4, 3, "recv-done.1", 40.0, 50.0, "host recv-done"),
+        _x_event(4, 3, "copy.3", 90.0, 2.0, "data formatting"),
+        # Step 1 on TPU:0 (pid 3): 2 ms barrier-cores (excluded) + 72 ms
+        # XLA Ops ending with copy.3
+        _x_event(3, 2, "jit_all_reduce_sharded(1)", 198.0, 74.0),
+        _x_event(3, 7, "barrier-cores", 198.0, 2.0),
+        _x_event(3, 3, "send", 200.0, 0.0, "host send"),
+        _x_event(3, 3, "recv-done", 210.0, 58.0, "host recv-done"),
+        _x_event(3, 3, "slice_add_fusion", 268.0, 2.0, "loop fusion"),
+        _x_event(3, 3, "copy.3", 270.0, 2.0, "data formatting"),
+        # Step 1 on TPU:1 (pid 4): 2 ms barrier-cores (excluded) + 122 ms
+        # XLA Ops starting with send-start and ending with copy.3
+        _x_event(4, 2, "jit_all_reduce_sharded(1)", 198.0, 124.0),
+        _x_event(4, 7, "barrier-cores", 198.0, 2.0),
+        _x_event(4, 3, "send-start", 200.0, 0.0, "host send"),
+        _x_event(4, 3, "recv-done", 220.0, 98.0, "host recv-done"),
+        _x_event(4, 3, "slice_add_fusion", 318.0, 2.0, "loop fusion"),
+        _x_event(4, 3, "copy.3", 320.0, 2.0, "data formatting"),
+    ]
+    with gzip.open(trace_path, "wt", encoding="utf-8") as f:
+      json.dump({"traceEvents": trace_events}, f)
+
+    bm = collectives.DcnAllReduceBenchmark(
+        config=collectives.DcnAllReduceParams(
+            matrix_dim=64, dtype="float32", warmup_tries=0, num_runs=2
+        ),
+        hardware_spec=system.TPU7X_HARDWARE_SPEC,
+        xprof_config=base.XprofConfig(
+            xprof_timing=True,
+            xprof_dir=trace_dir,
+            device_timing_aggregation=(
+                constants.XprofDeviceTimingAggregation.GLOBAL_SLOWEST_PER_STEP
+            ),
+        ),
+    )
+    _setup_on_dcn_mesh(bm, num_slices=2)
+    bm._xprof_dir_actual = trace_dir  # pylint: disable=protected-access
+    two_local_devs = list(_ALL_CPU_DEVICES[:2])
+    with (
+        mock.patch.object(jax, "local_devices", return_value=two_local_devs),
+        mock.patch.object(jax, "local_device_count", return_value=2),
+        mock.patch.object(
+            multihost_utils,
+            "process_allgather",
+            side_effect=[
+                np.array([[0, 2], [0, 2]], dtype=np.int32),
+                np.array([[103.0, 122.0], [90.0, 130.0]], dtype=np.float32),
+            ],
+        ),
+        mock.patch.object(profiler, "upload_xprof_trace", return_value=None),
+    ):
+      metrics = bm.calculate_metrics([105.0, 135.0])
+      metrics, xprof_res = bm._apply_xprof_timing_and_sync(metrics)  # pylint: disable=protected-access
+      per_dev_summary = bm._summarize_metrics_per_local_device(  # pylint: disable=protected-access
+          xprof_res.per_local_device_durations
+      )
+
+    self.assertEqual(metrics["xprof_captured_runs"], 2)
+    self.assertAlmostEqual(metrics["xprof_p50_ms"], 116.5, places=4)
+    expected_xprof_gbps = (
+        bm.get_total_bytes() * 8.0 * 2 / ((116.5 / 1000.0) * 1e9)
+    )
+    self.assertAlmostEqual(
+        metrics["xprof_bandwidth_per_host_gbps"], expected_xprof_gbps, places=4
+    )
+    self.assertIsNone(xprof_res.measured_device)
+    self.assertEqual(xprof_res.durations, [103.0, 130.0])
+    self.assertIsNotNone(per_dev_summary)
+    self.assertAlmostEqual(
+        per_dev_summary["process_0/TPU:0"]["p50_ms"], 87.5, places=4
+    )
+    self.assertAlmostEqual(
+        per_dev_summary["process_0/TPU:1"]["p50_ms"], 102.0, places=4
     )
 
   def test_all_gather_schema_coverage(self):

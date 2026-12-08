@@ -1405,7 +1405,9 @@ benchmark:
     mock_run_benchmarks.assert_not_called()
 
   @parameterized.named_parameters(
+      ("measured_device_or_first", "measured_device_or_first"),
       ("local_slowest_device", "local_slowest_device"),
+      ("local_slowest_per_step", "local_slowest_per_step"),
       ("global_slowest_per_step", "global_slowest_per_step"),
   )
   @mock.patch.object(runner, "run_benchmarks")
@@ -1430,7 +1432,9 @@ benchmark:
     )
 
   @parameterized.named_parameters(
+      ("measured_device_or_first", "measured_device_or_first"),
       ("local_slowest_device", "local_slowest_device"),
+      ("local_slowest_per_step", "local_slowest_per_step"),
       ("global_slowest_per_step", "global_slowest_per_step"),
   )
   @mock.patch.object(runner, "run_benchmarks")

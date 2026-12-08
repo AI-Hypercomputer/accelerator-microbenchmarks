@@ -68,7 +68,7 @@ Throughput and bandwidth metrics follow
 | **`host_to_device` / `device_to_host`** | Host I/O Bandwidth (`GB/s`) & Roofline (`%`) | `*_bandwidth_per_{device,chip,host}_gb_s` (measured/derived/`None` per `scope`) |
 | **`device_to_device`** | Link Bandwidth (`GB/s`) | `*_bandwidth_per_device_gb_s` |
 | **`all_reduce` / `all_gather` / `all_to_all`** | ICI Collective Bus Bandwidth (`GB/s`) | `*_bandwidth_per_chip_gb_s` (+ ICI roofline `%` for `all_to_all`) |
-| **`dcn_all_reduce` / `dcn_all_to_all`** | Multi-Slice DCN Bus Bandwidth (`Gbit/s`) | `wall_clock_bandwidth_per_host_gbps` (`xprof_*` not populated) |
+| **`dcn_all_reduce` / `dcn_all_to_all`** | Multi-Slice DCN Bus Bandwidth (`Gbit/s`) | `*_bandwidth_per_host_gbps` (`dcn_all_reduce` sets `xprof_timing: true`; `dcn_all_to_all` keeps `xprof_timing: false`) |
 
 ---
 
@@ -675,9 +675,10 @@ $$R$$.
 - **Operation**: Evaluates cross-slice Data Center Network (DCN) collectives
     over a 2D `("dcn", "ici")` mesh across `R = num_slices >= 2` equal-size TPU
     slices (each device exchanges `(matrix_dim, 8, 128)` shards with the device
-    at the same ICI coordinate in every other slice). `xprof_*` metrics are not
-    populated on DCN (no `MARKER` scope; canonical configs set
-    `xprof_timing: false`).
+    at the same ICI coordinate in every other slice). Canonical
+    `dcn_all_reduce` configs enable `xprof_timing: true` with
+    `xprof_device_timing_aggregation: local_slowest_per_step`
+    (`dcn_all_to_all` keeps `xprof_timing: false`).
 - **Parameters**: `matrix_dim` (`int`, default `1024`; `dcn_all_to_all` floors
     it to a multiple of `R`, raises if `< R`, and reports
     `requested_matrix_dim`), `dtype` (`str`, default `"bfloat16"`, sub-byte
@@ -688,8 +689,8 @@ $$R$$.
     (`transfer_size_per_device_mib` in `MiB`) are
     $$2 \times S \times \frac{R - 1}{R}$$ (`dcn_all_reduce`) and
     $$S \times \frac{R - 1}{R}$$ (`dcn_all_to_all`). Emits
-    `wall_clock_bandwidth_per_host_gbps` in **Gbit/s** — an exception to the
-    `_gb_s` convention, computed as
+    `{wall_clock|xprof}_bandwidth_per_host_gbps` in **Gbit/s** — an exception
+    to the `_gb_s` convention, computed as
     `(per_device_bytes × 8 / (latency_s × 1e9)) × local_device_count` — plus
     `shard_size_mib`, `transfer_size_per_device_mib`, `replica_group_rank`
     (`num_slices`), and `requested_matrix_dim` (`dcn_all_to_all`).
