@@ -180,8 +180,31 @@ def _mock_tpu7x_devices(
   ]
 
 
+# DCN benchmarks and their configs, for tests of the shared DCN base.
+_DCN_BENCHMARKS: tuple[tuple[str, type[Any], type[Any]], ...] = (
+    (
+        "dcn_all_reduce",
+        collectives.DcnAllReduceBenchmark,
+        collectives.DcnAllReduceParams,
+    ),
+    (
+        "dcn_all_gather",
+        collectives.DcnAllGatherBenchmark,
+        collectives.DcnCollectivesParams,
+    ),
+    (
+        "dcn_all_to_all",
+        collectives.DcnAllToAllBenchmark,
+        collectives.DcnCollectivesParams,
+    ),
+)
+
+
 def _setup_on_dcn_mesh(
-    bm: collectives.DcnCollectiveBenchmark, num_slices: int
+    bm: collectives.DcnCollectiveBenchmark,
+    num_slices: int,
+    extra_coords: tuple[int, ...] = (0, 0),
+    cores_per_chip: int = 2,
 ) -> None:
   """Runs bm.setup() with CPU devices split evenly into num_slices slices.
 
@@ -193,6 +216,8 @@ def _setup_on_dcn_mesh(
   Args:
     bm: DCN benchmark to set up.
     num_slices: Number of slices to split the CPU devices into.
+    extra_coords: Remaining chip coordinates beyond axis 0.
+    cores_per_chip: Number of cores per chip on the mocked devices.
   """
   devices_per_slice = len(_ALL_CPU_DEVICES) // num_slices
   total_devices = num_slices * devices_per_slice
@@ -205,8 +230,8 @@ def _setup_on_dcn_mesh(
   mock_devices = [
       mock.Mock(
           id=i,
-          coords=(i // 2, 0, 0),
-          core_on_chip=i % 2,
+          coords=(i // cores_per_chip, *extra_coords),
+          core_on_chip=i % cores_per_chip,
           slice_index=i // devices_per_slice,
       )
       for i in range(total_devices)
@@ -304,6 +329,12 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
     bm_class = registry.benchmark_registry.get_benchmark("dcn_all_reduce")
     self.assertEqual(bm_class, collectives.DcnAllReduceBenchmark)
     self.assertEqual(bm_class.Config, collectives.DcnAllReduceParams)
+
+  def test_dcn_all_gather_registered(self):
+    """Verify dcn_all_gather is registered with DcnCollectivesParams."""
+    bm_class = registry.benchmark_registry.get_benchmark("dcn_all_gather")
+    self.assertEqual(bm_class, collectives.DcnAllGatherBenchmark)
+    self.assertEqual(bm_class.Config, collectives.DcnCollectivesParams)
 
   def test_all_gather_registered(self):
     """Verify that the benchmark is correctly registered."""
@@ -1359,51 +1390,107 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
     )
 
   @parameterized.named_parameters(
-      ("tpu7x", system.TPU7X_HARDWARE_SPEC, (0, 0), 2),
-      ("v6e", system.V6E_HARDWARE_SPEC, (0,), 1),
+      (
+          f"{case_name}_{hw_name}",
+          bm_cls,
+          config_cls,
+          num_slices,
+          expected_out,
+          bytes_per_shard,
+          hardware_spec,
+          extra_coords,
+          cores_per_chip,
+      )
+      for (
+          case_name,
+          bm_cls,
+          config_cls,
+          num_slices,
+          expected_out,
+          bytes_per_shard,
+      ) in (
+          # Ring all-reduce: 2 * (n - 1) / n * shard_bytes per device.
+          (
+              "all_reduce_two_slices",
+              collectives.DcnAllReduceBenchmark,
+              collectives.DcnAllReduceParams,
+              2,
+              lambda x: x * 2,
+              1.0,
+          ),
+          (
+              "all_reduce_four_slices",
+              collectives.DcnAllReduceBenchmark,
+              collectives.DcnAllReduceParams,
+              4,
+              lambda x: x * 4,
+              1.5,
+          ),
+          # All-gather: (n - 1) * shard_bytes per device.
+          (
+              "all_gather_two_slices",
+              collectives.DcnAllGatherBenchmark,
+              collectives.DcnCollectivesParams,
+              2,
+              lambda x: np.tile(x, (2, 1, 1)),
+              1.0,
+          ),
+          (
+              "all_gather_four_slices",
+              collectives.DcnAllGatherBenchmark,
+              collectives.DcnCollectivesParams,
+              4,
+              lambda x: np.tile(x, (4, 1, 1)),
+              3.0,
+          ),
+      )
+      for hw_name, hardware_spec, extra_coords, cores_per_chip in (
+          ("tpu7x", system.TPU7X_HARDWARE_SPEC, (0, 0), 2),
+          ("v6e", system.V6E_HARDWARE_SPEC, (0,), 1),
+      )
   )
-  def test_dcn_all_reduce_schema_coverage(
-      self, hardware_spec, extra_coords, cores_per_chip
+  def test_dcn_schema_coverage(
+      self,
+      bm_cls,
+      config_cls,
+      num_slices,
+      expected_out,
+      bytes_per_shard,
+      hardware_spec,
+      extra_coords,
+      cores_per_chip,
   ):
-    """Verify DcnAllReduceBenchmark REPORT_SCHEMA, execution, and output keys."""
-    params = {"matrix_dim": 64, "dtype": "float32"}
-    config = collectives.DcnAllReduceParams(**params)
-    bm = collectives.DcnAllReduceBenchmark(
-        config=config, hardware_spec=hardware_spec
+    """Verify DCN collective REPORT_SCHEMA, execution, and output keys."""
+    config = config_cls(matrix_dim=64, dtype="float32")
+    bm = bm_cls(config=config, hardware_spec=hardware_spec)
+    _setup_on_dcn_mesh(
+        bm,
+        num_slices,
+        extra_coords=extra_coords,
+        cores_per_chip=cores_per_chip,
     )
-    dcn_mesh = jax.sharding.Mesh(
-        np.array(jax.devices()).reshape((2, 2)), ("dcn", "ici")
-    )
-    mock_devices = [
-        mock.Mock(
-            id=i,
-            coords=(i // cores_per_chip, *extra_coords),
-            core_on_chip=i % cores_per_chip,
-            slice_index=i // 2,
-        )
-        for i in range(4)
-    ]
-    with (
-        mock.patch.object(jax, "devices", return_value=mock_devices),
-        mock.patch.object(jax.sharding, "Mesh", return_value=dcn_mesh),
-    ):
-      bm.setup()
     (data,) = bm.generate_inputs()
     self.assertEqual(data.shape, (64, 8, 128))
     out = bm.run_op(data)
-    self.assertEqual(out.shape, (64, 8, 128))
-    expected = 2.0 * np.array(data)
+    expected = expected_out(np.array(data))
+    self.assertEqual(out.shape, expected.shape)
     for shard in out.addressable_shards:
       np.testing.assert_allclose(np.array(shard.data), expected, rtol=1e-5)
+    metadata = bm.get_workload_metadata()
+    self.assertEqual(metadata["replica_group_rank"], num_slices)
+    shard_bytes = 64 * 8 * 128 * 4
+    self.assertAlmostEqual(
+        bm.get_total_bytes(), bytes_per_shard * shard_bytes
+    )
     test_report_utils.assert_schema_matches_output(
         self, bm, ignored_keys=_COLLECTIVES_IGNORED_KEYS
     )
-    # DCN reports the transfer size per device: 2 * S * (n - 1) / n for n = 2
-    # slices is one shard, with no devices_per_chip factor.
+    # DCN reports the transfer size per device, with no devices_per_chip factor.
     shard_mib = 64 * 8 * 128 * 4 / (1024 * 1024)
-    metadata = bm.get_workload_metadata()
     self.assertAlmostEqual(metadata["shard_size_mib"], shard_mib)
-    self.assertAlmostEqual(metadata["transfer_size_per_device_mib"], shard_mib)
+    self.assertAlmostEqual(
+        metadata["transfer_size_per_device_mib"], bytes_per_shard * shard_mib
+    )
     self.assertNotIn("transfer_size_per_chip_mib", metadata)
     metrics = bm.derive_chip_metrics(bm.calculate_metrics([1.0]))
     expected_gbps = (
@@ -1455,15 +1542,19 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
     )
 
   @parameterized.named_parameters(
-      ("tpu7x", system.TPU7X_HARDWARE_SPEC, (0, 0)),
-      ("v6e", system.V6E_HARDWARE_SPEC, (0,)),
+      (f"{bm_name}_{hw_name}", bm_cls, config_cls, hardware_spec, extra_coords)
+      for bm_name, bm_cls, config_cls in _DCN_BENCHMARKS
+      for hw_name, hardware_spec, extra_coords in (
+          ("tpu7x", system.TPU7X_HARDWARE_SPEC, (0, 0)),
+          ("v6e", system.V6E_HARDWARE_SPEC, (0,)),
+      )
   )
   def test_dcn_setup_single_slice_raises_error(
-      self, hardware_spec, extra_coords
+      self, bm_cls, config_cls, hardware_spec, extra_coords
   ):
     """Verify DcnCollectiveBenchmark.setup rejects fewer than 2 slices."""
-    bm = collectives.DcnAllReduceBenchmark(
-        config=collectives.DcnAllReduceParams(matrix_dim=64, dtype="float32"),
+    bm = bm_cls(
+        config=config_cls(matrix_dim=64, dtype="float32"),
         hardware_spec=hardware_spec,
     )
     # Default CPU devices do not have slice_index -> treated as slice 0 only.
@@ -1486,15 +1577,19 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
         bm.setup()
 
   @parameterized.named_parameters(
-      ("tpu7x", system.TPU7X_HARDWARE_SPEC, (0, 0)),
-      ("v6e", system.V6E_HARDWARE_SPEC, (0,)),
+      (f"{bm_name}_{hw_name}", bm_cls, config_cls, hardware_spec, extra_coords)
+      for bm_name, bm_cls, config_cls in _DCN_BENCHMARKS
+      for hw_name, hardware_spec, extra_coords in (
+          ("tpu7x", system.TPU7X_HARDWARE_SPEC, (0, 0)),
+          ("v6e", system.V6E_HARDWARE_SPEC, (0,)),
+      )
   )
   def test_dcn_setup_unequal_slice_device_counts_raises_error(
-      self, hardware_spec, extra_coords
+      self, bm_cls, config_cls, hardware_spec, extra_coords
   ):
     """Verify DcnCollectiveBenchmark.setup rejects slices with different device counts."""
-    bm = collectives.DcnAllReduceBenchmark(
-        config=collectives.DcnAllReduceParams(matrix_dim=64, dtype="float32"),
+    bm = bm_cls(
+        config=config_cls(matrix_dim=64, dtype="float32"),
         hardware_spec=hardware_spec,
     )
     mismatched_devices = [
@@ -1728,6 +1823,31 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
         dcn_ar_bm._jit_fn.lower(dcn_ar_x).as_text(debug_info=True),  # pylint: disable=protected-access
     )
 
+  def test_all_gather_op_scope_by_topology(self):
+    """Verify ICI all-gather lowers inside MARKER and DCN all-gather does not."""
+    ici_bm = collectives.AllGatherBenchmark(
+        config=collectives.IciCollectivesParams(matrix_dim=64, dtype="float32"),
+        hardware_spec=system.TPU7X_HARDWARE_SPEC,
+        mesh=self.mock_mesh,
+    )
+    ici_bm.setup()
+    (ici_x,) = ici_bm.generate_inputs()
+    self.assertIn(
+        constants.MARKER,
+        ici_bm._jit_fn.lower(ici_x).as_text(debug_info=True),  # pylint: disable=protected-access
+    )
+
+    dcn_bm = collectives.DcnAllGatherBenchmark(
+        config=collectives.DcnCollectivesParams(matrix_dim=64, dtype="float32"),
+        hardware_spec=system.TPU7X_HARDWARE_SPEC,
+    )
+    _setup_on_dcn_mesh(dcn_bm, num_slices=2)
+    (dcn_x,) = dcn_bm.generate_inputs()
+    self.assertNotIn(
+        constants.MARKER,
+        dcn_bm._jit_fn.lower(dcn_x).as_text(debug_info=True),  # pylint: disable=protected-access
+    )
+
   @parameterized.named_parameters(
       dict(
           testcase_name="host_send",
@@ -1878,47 +1998,66 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
     )
     self.assertEqual(bm.match_xprof_op_fallback(event), expected)
 
-  def test_dcn_all_reduce_post_run_processing_syncs_multihost_only(self):
-    """Verify post_run_processing calls sync_global_devices only on multihost."""
-    bm = collectives.DcnAllReduceBenchmark(
-        config=collectives.DcnAllReduceParams(),
+  @parameterized.named_parameters(
+      (
+          "dcn_all_reduce",
+          collectives.DcnAllReduceBenchmark,
+          collectives.DcnAllReduceParams,
+      ),
+      (
+          "dcn_all_gather",
+          collectives.DcnAllGatherBenchmark,
+          collectives.DcnCollectivesParams,
+      ),
+  )
+  def test_dcn_post_run_processing_syncs_global_devices(
+      self, bm_cls, config_cls
+  ):
+    """Verify post_run_processing calls sync_global_devices after each run."""
+    bm = bm_cls(
+        config=config_cls(),
         hardware_spec=system.TPU7X_HARDWARE_SPEC,
     )
-    with (
-        mock.patch.object(jax, "process_count", return_value=2),
-        mock.patch.object(multihost_utils, "sync_global_devices") as mock_sync,
-    ):
+    with mock.patch.object(
+        multihost_utils, "sync_global_devices", autospec=True
+    ) as mock_sync:
       bm.post_run_processing(outputs=None, run_index=3)
-    mock_sync.assert_called_once_with("DcnAllReduceBenchmark:measure:3")
+    mock_sync.assert_called_once_with(f"{bm_cls.__name__}:measure:3")
 
-    with (
-        mock.patch.object(jax, "process_count", return_value=1),
-        mock.patch.object(multihost_utils, "sync_global_devices") as mock_sync,
-    ):
+  def test_dcn_all_to_all_post_run_processing_does_not_sync(self):
+    """Verify dcn_all_to_all post_run_processing does not sync hosts."""
+    bm = collectives.DcnAllToAllBenchmark(
+        config=collectives.DcnCollectivesParams(),
+        hardware_spec=system.TPU7X_HARDWARE_SPEC,
+    )
+    with mock.patch.object(
+        multihost_utils, "sync_global_devices", autospec=True
+    ) as mock_sync:
       bm.post_run_processing(outputs=None, run_index=3)
     mock_sync.assert_not_called()
 
-  def test_dcn_all_reduce_setup_rejects_nonzero_min_duration_multihost(self):
-    """Verify multihost setup rejects min_duration_s != 0 to avoid deadlocks."""
-    bm = collectives.DcnAllReduceBenchmark(
-        config=collectives.DcnAllReduceParams(min_duration_s=1.0),
+  @parameterized.named_parameters(*_DCN_BENCHMARKS)
+  def test_dcn_setup_rejects_nonzero_min_duration(self, bm_cls, config_cls):
+    """Verify setup rejects min_duration_s != 0 to avoid multihost deadlocks."""
+    bm_nonzero = bm_cls(
+        config=config_cls(min_duration_s=1.0),
         hardware_spec=system.TPU7X_HARDWARE_SPEC,
     )
-    with mock.patch.object(jax, "process_count", return_value=2):
-      with self.assertRaisesRegex(ValueError, "min_duration_s=0"):
-        bm.setup()
+    with self.assertRaisesRegex(ValueError, "min_duration_s=0"):
+      bm_nonzero.setup()
 
-    with (
-        mock.patch.object(jax, "process_count", return_value=1),
-        mock.patch.object(
-            collectives.BaseCollectiveBenchmark, "setup"
-        ) as mock_super_setup,
-    ):
-      bm.setup()
+    bm_zero = bm_cls(
+        config=config_cls(min_duration_s=0.0),
+        hardware_spec=system.TPU7X_HARDWARE_SPEC,
+    )
+    with mock.patch.object(
+        collectives.BaseCollectiveBenchmark, "setup"
+    ) as mock_super_setup:
+      bm_zero.setup()
     mock_super_setup.assert_called_once_with()
 
-  def test_dcn_all_reduce_xprof_fallback_and_global_slowest_per_step(self):
-    """Verify DCN XProf fallback and global_slowest_per_step end-to-end."""
+  def _write_dcn_trace(self, module_name: str) -> str:
+    """Writes a 2-device, 2-step DCN XProf trace with an interleaved barrier."""
     trace_dir = self.create_tempdir().full_path
     trace_path = os.path.join(trace_dir, "dcn_host0.trace.json.gz")
 
@@ -1946,13 +2085,14 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
           "args": args,
       }
 
-    # 2 local devices (/device:TPU:0 -> pid 3, /device:TPU:1 -> pid 4), 2 steps:
+    # 2 local devices (/device:TPU:0 -> pid 3, /device:TPU:1 -> pid 4), 2 timed
+    # steps interleaved with a sync_global_devices() barrier (`jit__identity_fn`
+    # excluded by profiler.py):
     # Step 0: barrier-cores excluded; pad..slice (103 ms) on TPU:0,
     #         send..copy.3 (82 ms) on TPU:1 -> local max 103 ms.
     # Step 1: barrier-cores excluded; send..copy.3 (72 ms) on TPU:0,
     #         send-start..copy.3 (122 ms) on TPU:1 -> local max 122 ms.
-    # Remote slice (host 1) local maxima = [90 ms, 130 ms] ->
-    # global_slowest_per_step = [103 ms, 130 ms] (p50 = 116.5 ms).
+    # local_slowest_per_step = [103 ms, 122 ms] (p50 = 112.5 ms).
     trace_events = [
         {
             "ph": "M",
@@ -1966,9 +2106,23 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
             "name": "process_name",
             "args": {"name": "/device:TPU:1"},
         },
+        {
+            "ph": "M",
+            "pid": 3,
+            "tid": 2,
+            "name": "thread_name",
+            "args": {"name": "XLA Modules"},
+        },
+        {
+            "ph": "M",
+            "pid": 4,
+            "tid": 2,
+            "name": "thread_name",
+            "args": {"name": "XLA Modules"},
+        },
         # Step 0 on TPU:0 (pid 3): 1 ms barrier-cores (excluded) + 103 ms
         # XLA Ops (pad..slice)
-        _x_event(3, 2, "jit_all_reduce_sharded(1)", 9.0, 104.0),
+        _x_event(3, 2, module_name, 9.0, 104.0),
         _x_event(3, 7, "barrier-cores", 9.0, 1.0),
         _x_event(3, 3, "pad", 10.0, 2.0, "pad"),
         _x_event(3, 3, "send", 12.0, 0.0, "host send"),
@@ -1976,16 +2130,22 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
         _x_event(3, 3, "slice_add_fusion", 60.0, 2.0, "loop fusion"),
         _x_event(3, 3, "recv-done.1", 62.0, 49.0, "host recv-done"),
         _x_event(3, 3, "slice", 111.0, 2.0, "slice"),
+        # Interleaved sync_global_devices() barrier step on TPU:0 (excluded).
+        _x_event(3, 2, "jit__identity_fn(1)", 140.0, 5.0),
+        _x_event(3, 3, "all-reduce", 141.0, 4.0, "all-reduce"),
         # Step 0 on TPU:1 (pid 4): 1 ms barrier-cores (excluded) + 82 ms
         # XLA Ops (send..copy.3)
-        _x_event(4, 2, "jit_all_reduce_sharded(1)", 9.0, 83.0),
+        _x_event(4, 2, module_name, 9.0, 83.0),
         _x_event(4, 7, "barrier-cores", 9.0, 1.0),
         _x_event(4, 3, "send", 10.0, 0.0, "host send"),
         _x_event(4, 3, "recv-done.1", 40.0, 50.0, "host recv-done"),
         _x_event(4, 3, "copy.3", 90.0, 2.0, "data formatting"),
+        # Interleaved sync_global_devices() barrier step on TPU:1 (excluded).
+        _x_event(4, 2, "jit__identity_fn(1)", 140.0, 5.0),
+        _x_event(4, 3, "all-reduce", 141.0, 4.0, "all-reduce"),
         # Step 1 on TPU:0 (pid 3): 2 ms barrier-cores (excluded) + 72 ms
         # XLA Ops ending with copy.3
-        _x_event(3, 2, "jit_all_reduce_sharded(1)", 198.0, 74.0),
+        _x_event(3, 2, module_name, 198.0, 74.0),
         _x_event(3, 7, "barrier-cores", 198.0, 2.0),
         _x_event(3, 3, "send", 200.0, 0.0, "host send"),
         _x_event(3, 3, "recv-done", 210.0, 58.0, "host recv-done"),
@@ -1993,7 +2153,7 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
         _x_event(3, 3, "copy.3", 270.0, 2.0, "data formatting"),
         # Step 1 on TPU:1 (pid 4): 2 ms barrier-cores (excluded) + 122 ms
         # XLA Ops starting with send-start and ending with copy.3
-        _x_event(4, 2, "jit_all_reduce_sharded(1)", 198.0, 124.0),
+        _x_event(4, 2, module_name, 198.0, 124.0),
         _x_event(4, 7, "barrier-cores", 198.0, 2.0),
         _x_event(4, 3, "send-start", 200.0, 0.0, "host send"),
         _x_event(4, 3, "recv-done", 220.0, 98.0, "host recv-done"),
@@ -2002,7 +2162,13 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
     ]
     with gzip.open(trace_path, "wt", encoding="utf-8") as f:
       json.dump({"traceEvents": trace_events}, f)
+    return trace_dir
 
+  def test_dcn_all_reduce_xprof_fallback_and_global_slowest_per_step(self):
+    """Verify DCN XProf fallback and global_slowest_per_step end-to-end."""
+    # Remote slice (host 1) local maxima = [90 ms, 130 ms] ->
+    # global_slowest_per_step = [103 ms, 130 ms] (p50 = 116.5 ms).
+    trace_dir = self._write_dcn_trace("jit_all_reduce_sharded(1)")
     bm = collectives.DcnAllReduceBenchmark(
         config=collectives.DcnAllReduceParams(
             matrix_dim=64, dtype="float32", warmup_tries=0, num_runs=2
@@ -2016,6 +2182,7 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
             ),
         ),
     )
+    self.assertTrue(bm.xprof_disable_host_tracer)
     _setup_on_dcn_mesh(bm, num_slices=2)
     bm._xprof_dir_actual = trace_dir  # pylint: disable=protected-access
     two_local_devs = list(_ALL_CPU_DEVICES[:2])
@@ -2025,12 +2192,15 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
         mock.patch.object(
             multihost_utils,
             "process_allgather",
+            autospec=True,
             side_effect=[
                 np.array([[0, 2], [0, 2]], dtype=np.int32),
                 np.array([[103.0, 122.0], [90.0, 130.0]], dtype=np.float32),
             ],
         ),
-        mock.patch.object(profiler, "upload_xprof_trace", return_value=None),
+        mock.patch.object(
+            profiler, "upload_xprof_trace", autospec=True, return_value=None
+        ),
     ):
       metrics = bm.calculate_metrics([105.0, 135.0])
       metrics, xprof_res = bm._apply_xprof_timing_and_sync(metrics)  # pylint: disable=protected-access
@@ -2048,6 +2218,61 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
     )
     self.assertIsNone(xprof_res.measured_device)
     self.assertEqual(xprof_res.durations, [103.0, 130.0])
+    self.assertIsNotNone(per_dev_summary)
+    self.assertAlmostEqual(
+        per_dev_summary["process_0/TPU:0"]["p50_ms"], 87.5, places=4
+    )
+    self.assertAlmostEqual(
+        per_dev_summary["process_0/TPU:1"]["p50_ms"], 102.0, places=4
+    )
+
+  def test_dcn_all_gather_xprof_local_slowest_per_step(self):
+    """Verify DCN all-gather XProf fallback and local_slowest_per_step."""
+    trace_dir = self._write_dcn_trace("jit_all_gather_sharded(1)")
+    bm = collectives.DcnAllGatherBenchmark(
+        config=collectives.DcnCollectivesParams(
+            matrix_dim=64, dtype="float32", warmup_tries=0, num_runs=2
+        ),
+        hardware_spec=system.TPU7X_HARDWARE_SPEC,
+        xprof_config=base.XprofConfig(
+            xprof_timing=True,
+            xprof_dir=trace_dir,
+            device_timing_aggregation=(
+                constants.XprofDeviceTimingAggregation.LOCAL_SLOWEST_PER_STEP
+            ),
+        ),
+    )
+    self.assertTrue(bm.xprof_disable_host_tracer)
+    _setup_on_dcn_mesh(bm, num_slices=2)
+    bm._xprof_dir_actual = trace_dir  # pylint: disable=protected-access
+    two_local_devs = list(_ALL_CPU_DEVICES[:2])
+    with (
+        mock.patch.object(jax, "local_devices", return_value=two_local_devs),
+        mock.patch.object(jax, "local_device_count", return_value=2),
+        mock.patch.object(
+            multihost_utils, "process_allgather", autospec=True
+        ) as mock_allgather,
+        mock.patch.object(
+            profiler, "upload_xprof_trace", autospec=True, return_value=None
+        ),
+    ):
+      metrics = bm.calculate_metrics([105.0, 135.0])
+      metrics, xprof_res = bm._apply_xprof_timing_and_sync(metrics)  # pylint: disable=protected-access
+      per_dev_summary = bm._summarize_metrics_per_local_device(  # pylint: disable=protected-access
+          xprof_res.per_local_device_durations
+      )
+
+    mock_allgather.assert_not_called()
+    self.assertEqual(metrics["xprof_captured_runs"], 2)
+    self.assertAlmostEqual(metrics["xprof_p50_ms"], 112.5, places=4)
+    expected_xprof_gbps = (
+        bm.get_total_bytes() * 8.0 * 2 / ((112.5 / 1000.0) * 1e9)
+    )
+    self.assertAlmostEqual(
+        metrics["xprof_bandwidth_per_host_gbps"], expected_xprof_gbps, places=4
+    )
+    self.assertIsNone(xprof_res.measured_device)
+    self.assertEqual(xprof_res.durations, [103.0, 122.0])
     self.assertIsNotNone(per_dev_summary)
     self.assertAlmostEqual(
         per_dev_summary["process_0/TPU:0"]["p50_ms"], 87.5, places=4
@@ -2318,7 +2543,7 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
       (
           "all_gather",
           collectives.AllGatherBenchmark,
-          (collectives.IciCollectiveBenchmark,),
+          (collectives.AllGatherOpMixin, collectives.IciCollectiveBenchmark),
           collectives.IciCollectivesParams,
       ),
       (
@@ -2344,6 +2569,12 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
           collectives.DcnAllReduceBenchmark,
           (collectives.AllReduceOpMixin, collectives.DcnCollectiveBenchmark),
           collectives.DcnAllReduceParams,
+      ),
+      (
+          "dcn_all_gather",
+          collectives.DcnAllGatherBenchmark,
+          (collectives.AllGatherOpMixin, collectives.DcnCollectiveBenchmark),
+          collectives.DcnCollectivesParams,
       ),
       (
           "dcn_all_to_all",
@@ -2448,6 +2679,19 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
           ],
       ),
       (
+          "dcn_all_gather",
+          collectives.DcnAllGatherBenchmark,
+          [
+              "dtype",
+              "matrix_dim",
+              "shard_size_mib",
+              "wall_clock_p50_ms",
+              "wall_clock_bandwidth_per_host_gbps",
+              "xprof_p50_ms",
+              "xprof_bandwidth_per_host_gbps",
+          ],
+      ),
+      (
           "dcn_all_to_all",
           collectives.DcnAllToAllBenchmark,
           [
@@ -2466,14 +2710,31 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
     self.assertEqual([col for col, _ in bm_cls.REPORT_SCHEMA], expected_cols)
 
   @parameterized.named_parameters(
-      ("all_gather", collectives.AllGatherBenchmark),
-      ("all_to_all", collectives.AllToAllBenchmark),
-      ("reduce_scatter", collectives.ReduceScatterBenchmark),
+      (
+          "all_gather",
+          collectives.AllGatherBenchmark,
+          collectives.IciCollectivesParams,
+      ),
+      (
+          "dcn_all_gather",
+          collectives.DcnAllGatherBenchmark,
+          collectives.DcnCollectivesParams,
+      ),
+      (
+          "all_to_all",
+          collectives.AllToAllBenchmark,
+          collectives.IciCollectivesParams,
+      ),
+      (
+          "reduce_scatter",
+          collectives.ReduceScatterBenchmark,
+          collectives.ReduceScatterParams,
+      ),
   )
-  def test_get_run_identifier(self, bm_cls):
+  def test_get_run_identifier(self, bm_cls, config_cls):
     """Verify non-all-reduce collectives use the dim_<matrix_dim> identifier."""
     bm = bm_cls(
-        config=collectives.IciCollectivesParams(matrix_dim=64),
+        config=config_cls(matrix_dim=64),
         hardware_spec=system.TPU7X_HARDWARE_SPEC,
         mesh=self.mock_mesh,
     )

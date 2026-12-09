@@ -485,7 +485,11 @@ class WorkloadSubmitterTest(parameterized.TestCase):
     )
     self.assertNotEmpty(resolved)
     self.assertTrue(
-        all(p.stem in ("all_gather", "gemm") for p in resolved), resolved
+        all(
+            p.stem in ("all_gather", "dcn_all_gather", "gemm")
+            for p in resolved
+        ),
+        resolved,
     )
 
   def test_resolve_config_files_v6e_categories(self):

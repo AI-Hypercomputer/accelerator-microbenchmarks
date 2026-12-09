@@ -27,7 +27,7 @@ Every benchmark supports the following baseline execution parameters:
 | :--- | :--- | :--- | :--- |
 | `warmup_tries` | `int` | `10` | Untimed iterations before measurement (XLA JIT compile and clock settle). |
 | `num_runs` | `int` | `10` | Minimum timed measurement iterations executed in the timing loop. |
-| `min_duration_s` | `float` | `0.0` | Minimum measurement duration in seconds. When `> 0.0`, warmup runs at least `min(1.0, min_duration_s / 5)` s and measurement continues until both `num_runs` and `min_duration_s` are met. Must be `0.0` for [`gemm_chained`](#212-chained-matrix-multiplication--determinism-check-gemm_chained-experimental) and `> 0.0` for [`gemm_throttling`](#211-gemm-throttling-gemm_throttling-experimental); [`gemm_pulse`](#213-gemm-pulse-gemm_pulse-experimental) uses it as the untraced middle-phase duration. |
+| `min_duration_s` | `float` | `0.0` | Minimum measurement duration in seconds. When `> 0.0`, warmup runs at least `min(1.0, min_duration_s / 5)` s and measurement continues until both `num_runs` and `min_duration_s` are met. Must be `0.0` for [`gemm_chained`](#212-chained-matrix-multiplication--determinism-check-gemm_chained-experimental) and [multi-slice DCN collectives](#26-multi-slice-dcn-collectives-dcn_all_reduce-dcn_all_gather-dcn_all_to_all), and `> 0.0` for [`gemm_throttling`](#211-gemm-throttling-gemm_throttling-experimental); [`gemm_pulse`](#213-gemm-pulse-gemm_pulse-experimental) uses it as the untraced middle-phase duration. |
 
 > [!NOTE]
 > Dtype fields accept
@@ -68,7 +68,7 @@ Throughput and bandwidth metrics follow
 | **`host_to_device` / `device_to_host`** | Host I/O Bandwidth (`GB/s`) & Roofline (`%`) | `*_bandwidth_per_{device,chip,host}_gb_s` (measured/derived/`None` per `scope`) |
 | **`device_to_device`** | Link Bandwidth (`GB/s`) | `*_bandwidth_per_device_gb_s` |
 | **`all_reduce` / `all_gather` / `all_to_all`** | ICI Collective Bus Bandwidth (`GB/s`) | `*_bandwidth_per_chip_gb_s` (+ ICI roofline `%` for `all_to_all`) |
-| **`dcn_all_reduce` / `dcn_all_to_all`** | Multi-Slice DCN Bus Bandwidth (`Gbit/s`) | `*_bandwidth_per_host_gbps` (`dcn_all_reduce` sets `xprof_timing: true`; `dcn_all_to_all` keeps `xprof_timing: false`) |
+| **`dcn_all_reduce` / `dcn_all_gather` / `dcn_all_to_all`** | Multi-Slice DCN Bus Bandwidth (`Gbit/s`) | `*_bandwidth_per_host_gbps` (`dcn_all_reduce` and `dcn_all_gather` set `xprof_timing: true`; `dcn_all_to_all` keeps `xprof_timing: false`) |
 
 ---
 
@@ -669,16 +669,22 @@ $$R$$.
 
 ---
 
-<a id="26-multi-slice-dcn-collectives-dcn_all_reduce-dcn_all_to_all"></a>
-### 2.6 Multi-Slice DCN Collectives (`dcn_all_reduce`, `dcn_all_to_all`)
+<a id="26-multi-slice-dcn-collectives-dcn_all_reduce-dcn_all_gather-dcn_all_to_all"></a>
+### 2.6 Multi-Slice DCN Collectives (`dcn_all_reduce`, `dcn_all_gather`, `dcn_all_to_all`)
 
 - **Operation**: Evaluates cross-slice Data Center Network (DCN) collectives
     over a 2D `("dcn", "ici")` mesh across `R = num_slices >= 2` equal-size TPU
     slices (each device exchanges `(matrix_dim, 8, 128)` shards with the device
     at the same ICI coordinate in every other slice). Canonical
-    `dcn_all_reduce` configs enable `xprof_timing: true` with
-    `xprof_device_timing_aggregation: local_slowest_per_step`
-    (`dcn_all_to_all` keeps `xprof_timing: false`).
+    `dcn_all_reduce` and `dcn_all_gather` configs enable `xprof_timing: true`
+    with `xprof_device_timing_aggregation: local_slowest_per_step`
+    (`dcn_all_to_all` keeps `xprof_timing: false`). All DCN collectives require
+    `min_duration_s: 0.0` (so hosts do not deadlock on differing stop times),
+    disable host `TraceMe` collection (`host_tracer_level=0`), and parse
+    on-device XLA HLO ops via `hlo_category` fallback; `dcn_all_reduce` and
+    `dcn_all_gather` also synchronize all hosts between timed iterations via an
+    untimed `sync_global_devices()` barrier (excluding the barrier step
+    `jit__identity_fn` from XProf timing).
 - **Parameters**: `matrix_dim` (`int`, default `1024`; `dcn_all_to_all` floors
     it to a multiple of `R`, raises if `< R`, and reports
     `requested_matrix_dim`), `dtype` (`str`, default `"bfloat16"`, sub-byte
@@ -687,7 +693,8 @@ $$R$$.
     `seed` (`int`, default `0`).
 - **Formulas & Reported Metrics**: Per-device DCN transfer bytes
     (`transfer_size_per_device_mib` in `MiB`) are
-    $$2 \times S \times \frac{R - 1}{R}$$ (`dcn_all_reduce`) and
+    $$2 \times S \times \frac{R - 1}{R}$$ (`dcn_all_reduce`),
+    $$S \times (R - 1)$$ (`dcn_all_gather`), and
     $$S \times \frac{R - 1}{R}$$ (`dcn_all_to_all`). Emits
     `{wall_clock|xprof}_bandwidth_per_host_gbps` in **Gbit/s** — an exception
     to the `_gb_s` convention, computed as
@@ -696,6 +703,7 @@ $$R$$.
     (`num_slices`), and `requested_matrix_dim` (`dcn_all_to_all`).
 - **Canonical Configs**:
     [`configs/tpu7x/2x2x1/dcn_all_reduce.yaml`](../configs/tpu7x/2x2x1/dcn_all_reduce.yaml),
+    [`configs/tpu7x/2x2x1/dcn_all_gather.yaml`](../configs/tpu7x/2x2x1/dcn_all_gather.yaml),
     [`configs/tpu7x/2x2x1/dcn_all_to_all.yaml`](../configs/tpu7x/2x2x1/dcn_all_to_all.yaml), and
     [`configs/v6e/2x2/dcn_all_reduce.yaml`](../configs/v6e/2x2/dcn_all_reduce.yaml).
 

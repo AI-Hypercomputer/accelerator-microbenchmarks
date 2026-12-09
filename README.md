@@ -37,7 +37,7 @@ multi-host and multi-slice topologies:
 | **Host I/O (PCIe)** | **Host-to-Device (H2D)**<br>**Device-to-Host (D2H)** | Host CPU memory to/from accelerator HBM data transfers | • PCIe Transfer Bandwidth (**GB/s**)<br>• Host Link Roofline Efficiency (**%**)<br>• Transfer Latency (**ms**) |
 | **Interconnect (ICI)** | **Device-to-Device (D2D)** | Data transfers between each device pair, over ICI (different chips) or die-to-die (same chip) | • D2D Link Bandwidth (**GB/s**)<br>• Pairwise N × N Device Bandwidth Matrix<br>• Transfer Latency (**ms**) |
 | **Collectives (ICI)** | **All-Gather**<br>**All-Reduce**<br>**All-to-All** | Distributed intra-slice collective communication across multi-chip ICI topologies | • Collective Bus Bandwidth (**GB/s**)<br>• ICI Roofline Efficiency (**%**, `all_to_all`)<br>• Collective Step Latency (**ms**) |
-| **Multi-Slice Collectives (DCN)** | **DCN All-Reduce**<br>**DCN All-to-All** | Cross-slice collective communication over Data Center Network (DCN) | • Host DCN Bus Bandwidth (**Gbit/s**)<br>• Collective Step Latency (**ms**) |
+| **Multi-Slice Collectives (DCN)** | **DCN All-Reduce**<br>**DCN All-Gather**<br>**DCN All-to-All** | Cross-slice collective communication over Data Center Network (DCN) | • Host DCN Bus Bandwidth (**Gbit/s**)<br>• Collective Step Latency (**ms**) |
 
 ---
 
@@ -265,8 +265,8 @@ tpums benchmark run-config configs/sample_configs/parameter_sweep.yaml \
         - **Choosing a mode**: `global_slowest_per_step` is intended for
             multi-host ICI collectives, where all devices finish each step
             together and every host reports the same completion time. Canonical
-            multi-slice `dcn_all_reduce` configs default to
-            `local_slowest_per_step` (per-step max across each host's local
+            multi-slice `dcn_all_reduce` and `dcn_all_gather` configs default
+            to `local_slowest_per_step` (per-step max across each host's local
             devices) because DCN runs independent per-coordinate host rings with
             higher variance where a global per-step max under-reports typical
             host bandwidth (`global_slowest_per_step` remains supported when a
@@ -502,7 +502,7 @@ specifications, default values, and metric formulas in
 | **Host I/O (PCIe)** | Host-to-Device (H2D)<br>Device-to-Host (D2H) | [`host_to_device`](docs/BENCHMARKS.md#23-host-io-bandwidth-host_to_device-device_to_host)<br>[`device_to_host`](docs/BENCHMARKS.md#23-host-io-bandwidth-host_to_device-device_to_host) | **Single-Host Only** |
 | **Interconnect (ICI)** | Device-to-Device (D2D) | [`device_to_device`](docs/BENCHMARKS.md#24-inter-chip-interconnect-device_to_device) | **Single-Host & Multi-Host** |
 | **Collectives (ICI)** | All-Gather<br>All-Reduce<br>All-to-All | [`all_gather`](docs/BENCHMARKS.md#25-collective-communications-all_reduce-all_gather-all_to_all)<br>[`all_reduce`](docs/BENCHMARKS.md#25-collective-communications-all_reduce-all_gather-all_to_all)<br>[`all_to_all`](docs/BENCHMARKS.md#25-collective-communications-all_reduce-all_gather-all_to_all) | **Single-Host & Multi-Host** |
-| **Multi-Slice Collectives (DCN)** | DCN All-Reduce<br>DCN All-to-All | [`dcn_all_reduce`](docs/BENCHMARKS.md#26-multi-slice-dcn-collectives-dcn_all_reduce-dcn_all_to_all)<br>[`dcn_all_to_all`](docs/BENCHMARKS.md#26-multi-slice-dcn-collectives-dcn_all_reduce-dcn_all_to_all) | **Multi-Slice (DCN)** |
+| **Multi-Slice Collectives (DCN)** | DCN All-Reduce<br>DCN All-Gather<br>DCN All-to-All | [`dcn_all_reduce`](docs/BENCHMARKS.md#26-multi-slice-dcn-collectives-dcn_all_reduce-dcn_all_gather-dcn_all_to_all)<br>[`dcn_all_gather`](docs/BENCHMARKS.md#26-multi-slice-dcn-collectives-dcn_all_reduce-dcn_all_gather-dcn_all_to_all)<br>[`dcn_all_to_all`](docs/BENCHMARKS.md#26-multi-slice-dcn-collectives-dcn_all_reduce-dcn_all_gather-dcn_all_to_all) | **Multi-Slice (DCN)** |
 
 For experimental benchmarks (including thermal soaking/pulsing, chained
 determinism, and quantized GEMM benchmarks, Reduce-Scatter, 2D
@@ -540,8 +540,10 @@ tpums benchmark run gemm --help
 >     hosts in the topology (such as on **GKE**—see
 >     **[Running on GKE & Platform Automation](#platform-automation)** below).
 > - **Multi-Slice (DCN) Topologies (`>= 2` slices, e.g., `2 × tpu7x 2x2x1` or
->     `2 × v6e 2x2`)**: Required for `dcn_all_reduce` and `dcn_all_to_all`
+>     `2 × v6e 2x2`)**: Required for `dcn_all_reduce`, `dcn_all_gather`, and
+>     `dcn_all_to_all`
 >     (`configs/tpu7x/2x2x1/dcn_all_reduce.yaml`,
+>     `configs/tpu7x/2x2x1/dcn_all_gather.yaml`,
 >     `configs/tpu7x/2x2x1/dcn_all_to_all.yaml`,
 >     `configs/v6e/2x2/dcn_all_reduce.yaml`), launched across slices on **GKE**
 >     or a multi-slice TPU environment.
@@ -584,7 +586,7 @@ TPUMS records primary performance metrics across both timing domains:
 | **Latency (`ms`)** | `wall_clock_p50_ms`<br>*(+ `p90`, `avg`, `std`)* | `xprof_p50_ms`<br>*(+ `p90`, `avg`, `std`)* | Execution duration across timed iterations (`p50` median, `p90`, mean, and standard deviation). |
 | **Compute Throughput (`TFLOPS`)** | `wall_clock_tflops_per_chip`<br>`wall_clock_tflops_per_device` | `xprof_tflops_per_chip`<br>`xprof_tflops_per_device` | Achieved compute throughput per physical TPU chip or per logical device ($$10^{12}$$ FLOPS). |
 | **Bandwidth (`GB/s`)** | `wall_clock_bandwidth_per_chip_gb_s`<br>`wall_clock_bandwidth_per_device_gb_s`<br>`wall_clock_bandwidth_per_host_gb_s`<br>`wall_clock_hbm_bandwidth_per_device_gb_s` | `xprof_bandwidth_per_chip_gb_s`<br>`xprof_bandwidth_per_device_gb_s`<br>`xprof_bandwidth_per_host_gb_s`<br>`xprof_hbm_bandwidth_per_device_gb_s` | Achieved HBM, PCIe, ICI link, or collective bus bandwidth per chip, per device, or per host ($$10^9$$ bytes/sec); `*_hbm_bandwidth_per_device_gb_s` is modeled per-device HBM bandwidth emitted in `summary.csv` and `detailed.json` for compute-roofline benchmarks. |
-| **DCN Bandwidth (`Gbit/s`)** | `wall_clock_bandwidth_per_host_gbps` | `xprof_bandwidth_per_host_gbps` | Cross-slice DCN collective bus bandwidth per host in decimal gigabits/sec ($$10^9$$ bits/sec; canonical `dcn_all_reduce` configs set `xprof_timing: true`, while `dcn_all_to_all` keeps `xprof_timing: false`). |
+| **DCN Bandwidth (`Gbit/s`)** | `wall_clock_bandwidth_per_host_gbps` | `xprof_bandwidth_per_host_gbps` | Cross-slice DCN collective bus bandwidth per host in decimal gigabits/sec ($$10^9$$ bits/sec; canonical `dcn_all_reduce` and `dcn_all_gather` configs set `xprof_timing: true`, while `dcn_all_to_all` keeps `xprof_timing: false`). |
 | **Compute & HBM Utilization (`%`)** | `wall_clock_compute_utilization_pct`<br>`wall_clock_hbm_utilization_pct` | `xprof_compute_utilization_pct`<br>`xprof_hbm_utilization_pct` | Achieved compute throughput (`%` of `peak_tflops_per_device`) and effective HBM bandwidth (`%` of `peak_hbm_bw_per_device_gb_s`, using modeled bytes) utilization; emitted in `summary.csv` and `detailed.json` for compute-roofline benchmarks, and never clamped above `100%`. |
 | **Roofline Efficiency (`%`)** | `wall_clock_compute_roofline_efficiency_pct`<br>`wall_clock_memory_roofline_efficiency_pct`<br>`wall_clock_ici_roofline_efficiency_pct`<br>`wall_clock_roofline_efficiency_pct` | `xprof_compute_roofline_efficiency_pct`<br>`xprof_memory_roofline_efficiency_pct`<br>`xprof_ici_roofline_efficiency_pct`<br>`xprof_roofline_efficiency_pct` | Achieved compute, memory, ICI (`all_to_all` only), or host link (`host_to_device` / `device_to_host`: PCIe) performance as a percentage of the hardware's theoretical peak (equals $$\max(\text{compute\_util}, \text{hbm\_util})$$ for compute-roofline benchmarks). |
 

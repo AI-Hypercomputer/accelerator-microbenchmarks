@@ -969,7 +969,7 @@ benchmark:
       DummyPulseParams(min_duration_s=10.0, idle_s=-0.1)
 
   def test_collective_configs_xprof_device_timing_aggregation(self):
-    """Verifies collective configs set global_slowest_per_step on multi-host ICI, local_slowest_per_step on DCN all-reduce, and None on single-host ICI."""
+    """Verifies collective configs set global_slowest_per_step on multi-host ICI, local_slowest_per_step on DCN all-reduce and all-gather, and None on single-host ICI."""
     configs_root = os.path.normpath(
         os.path.join(os.path.dirname(__file__), "..", "configs")
     )
@@ -996,7 +996,7 @@ benchmark:
         (
             "tpu7x",
             ("2x2x1",),
-            ("dcn_all_reduce.yaml",),
+            ("dcn_all_reduce.yaml", "dcn_all_gather.yaml"),
             constants.XprofDeviceTimingAggregation.LOCAL_SLOWEST_PER_STEP,
         ),
         (
@@ -1027,6 +1027,28 @@ benchmark:
                 f" xprof_device_timing_aggregation={expected_mode!r} in"
                 f" {platform_dir}/{topo}/{filename}",
             )
+
+  def test_dcn_all_gather_config_enables_xprof_local_slowest_per_step(self):
+    """Verifies dcn_all_gather config uses xprof_timing + local_slowest."""
+    config_path = os.path.normpath(
+        os.path.join(
+            os.path.dirname(__file__),
+            "..",
+            "configs",
+            "tpu7x",
+            "2x2x1",
+            "dcn_all_gather.yaml",
+        )
+    )
+    expanded = config.load_config(config_path)
+    self.assertNotEmpty(expanded)
+    for task in expanded:
+      self.assertTrue(task.get("xprof_timing"))
+      self.assertEqual(
+          task.get("xprof_device_timing_aggregation"),
+          constants.XprofDeviceTimingAggregation.LOCAL_SLOWEST_PER_STEP,
+      )
+      self.assertEqual(task.get("min_duration_s", 0.0), 0.0)
 
 
 if __name__ == "__main__":
