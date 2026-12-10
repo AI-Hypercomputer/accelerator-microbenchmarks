@@ -81,7 +81,7 @@ Throughput and bandwidth metrics follow
 - **Operation**: Evaluates dense matrix multiplication independently on each
     device to measure compute throughput (**TFLOPS**) and compute roofline
     efficiency (**%**).
-- **Kernel Formula**: $$C_{\text{out}} = (\alpha \cdot \text{op}(A) \times \text{op}(B) + \beta \cdot C) \odot (SF_0 \times SF_1)$$
+- **Kernel Formula**: $$C_{\text{out}} = (\alpha \cdot \text{op}(A) \times \text{op}(B)) \odot SF_0 \odot SF_1 + \beta \cdot C$$
 - **FLOPs Formula (`total_flops`)**: Default (`alpha=1.0`, `beta=0.0`,
     `use_scaling_factors=False`) is `2 × M × N × K` per device; optional scaling
     or accumulation flags add elementwise `M × N` terms:
@@ -92,7 +92,7 @@ Throughput and bandwidth metrics follow
     | **Scalar Multiplier** ($$\alpha \cdot \text{op}(A)\text{op}(B)$$) | `alpha != 1.0` | `+ M × N` |
     | **Unscaled Accumulator Addition** ($$+ C$$) | `beta == 1.0` | `+ M × N` |
     | **Scaled Accumulator Addition** ($$+ \beta \cdot C$$) | `beta != 0.0` and `beta != 1.0` | `+ 2 × M × N` |
-    | **Quantized Output Rescaling** ($$\odot (SF_0 \times SF_1)$$) | `use_scaling_factors=True` | `+ 2 × M × N` |
+    | **Quantized Output Rescaling** ($$\odot SF_0 \odot SF_1$$) | `use_scaling_factors=True` | `+ 2 × M × N` |
 
 #### Parameters
 
@@ -101,15 +101,15 @@ Throughput and bandwidth metrics follow
 | `m` | `int` | `1024` | Matrix dimension `M` (rows of `op(A)` and output matrix `C_out`). |
 | `k` | `int` | `1024` | Contracting dimension `K` (columns of `op(A)` and rows of `op(B)`). |
 | `n` | `int` | `1024` | Matrix dimension `N` (columns of `op(B)` and output matrix `C_out`). |
-| `in_dtype` | `str` | `"bfloat16"` | Input operand dtype (e.g., `bfloat16`, `float8_e4m3fn`, `float32`, `int8`). Selects `peak_tflops_per_device` and `roofline_tflops_limit_per_device` (dtypes absent from the spec fall back to `bfloat16`; dtypes marked `None` omit all compute roofline metrics). |
+| `in_dtype` | `str` | `"bfloat16"` | Input operand dtype (e.g., `bfloat16`, `float8_e4m3fn`, `float32`, `int8`; `in_dtype`, `rhs_dtype`, and `out_dtype` must be `<= 32`-bit integer or floating-point dtypes). Selects `peak_tflops_per_device` and `roofline_tflops_limit_per_device` (dtypes absent from the spec fall back to `bfloat16`; dtypes marked `None` omit all compute roofline metrics). |
 | `rhs_dtype` | `str` | `""` | Data type of `B` (weights); empty = `in_dtype`. E.g. `in_dtype: float8_e4m3fn` with `rhs_dtype: int4` or `float4_e2m1fn` for an FP8 x INT4 / FP4 GEMM; the compute roofline uses the wider operand's peak. |
-| `out_dtype` | `str` | `"bfloat16"` | Output accumulation, accumulator `C`, and result tensor data type (e.g., `bfloat16`, `float32`). |
+| `out_dtype` | `str` | `"bfloat16"` | Output accumulation, accumulator `C`, and result tensor data type (e.g., `bfloat16`, `float32`). With `use_scaling_factors=True`, the matmul instead accumulates in `int32` for integer x integer GEMMs and in `float32` otherwise, and casts to `out_dtype` after rescaling. |
 | `transpose_a` | `bool` | `False` | Transpose operand matrix `A` prior to multiplication (`shape = (k, m)` when `True`, `(m, k)` when `False`). |
 | `transpose_b` | `bool` | `False` | Transpose operand matrix `B` prior to multiplication (`shape = (n, k)` when `True`, `(k, n)` when `False`). |
 | `alpha` | `float` | `1.0` | Scalar multiplier applied to the matrix product ($$\alpha \cdot A \times B$$). |
 | `beta` | `float` | `0.0` | Scalar multiplier applied to accumulator matrix `C` ($$\beta \cdot C$$). Allocates and adds an `M × N` accumulator matrix `C` when `beta != 0.0`. |
-| `use_scaling_factors` | `bool` | `False` | Allocate and apply row-wise (`M × 1`) and column-wise (`1 × N`) `float32` scaling factor vectors for quantized/FP8 rescaling. |
-| `seed` | `int` | `0` | PRNG seed for initializing input tensors in HBM. |
+| `use_scaling_factors` | `bool` | `False` | Allocate and apply row-wise (`M × 1`) and column-wise (`1 × N`) `float32` scaling factor vectors for quantized/FP8 rescaling, applied as elementwise broadcast multiplies to $$\alpha \cdot \text{op}(A) \times \text{op}(B)$$ before adding $$\beta \cdot C$$. |
+| `seed` | `int` | `0` | PRNG seed for initializing input tensors in HBM. Floating-point `A`, `B` and `C` are sampled from N(0, 1); integer ones are non-zero, uniform in ±[1, min(dtype max, 127)] ([1, 127] for unsigned dtypes). |
 
 > [!NOTE]
 > **`float32` shares the `bfloat16` peak.** MXU multiplies take `bfloat16`
@@ -145,9 +145,10 @@ Throughput and bandwidth metrics follow
     `{wall_clock|xprof}_hbm_bandwidth_per_device_gb_s` = modeled bytes /
     latency (`GB/s`), and `{wall_clock|xprof}_hbm_utilization_pct`
     (`hbm_bandwidth_per_device_gb_s / peak_hbm_bw_per_device_gb_s × 100`).
-    Modeled bytes are `A + B + OUT` (`+ C` when `beta != 0`), each read or
-    written once, for `gemm` and `gemm_throttling`; `chain_length ×` per-step
-    bytes (`X + B` read, `X` written) for `gemm_chained` and `gemm_pulse`;
+    Modeled bytes are `A + B + OUT` (`+ C` when `beta != 0`, `+ SF_0 + SF_1` in
+    `float32` when `use_scaling_factors=True`), each read or written once, for
+    `gemm` and `gemm_throttling`; `chain_length ×` per-step bytes (`X + B` read,
+    `X` written) for `gemm_chained` and `gemm_pulse`;
     `A + B` (or pre-quantized `B_q`) `+ OUT` for `gemm_quantized`; and
     `FLOPs / intensity` (each benchmark's own byte model) for other
     `RooflineMode.COMPUTE` benchmarks. Because this uses modeled bytes (the
@@ -242,7 +243,7 @@ run are compared after the measurement loop.
 
 `in_dtype` and `out_dtype` must be `bfloat16`, `float16`, `float32`,
 `float8_e4m3fn` or `float8_e5m2`: the floats whose bit width (8, 16 or 32) the
-checksum supports. Unlike `gemm`, there is no `n`, `transpose_a`,
+checksum supports. Unlike `gemm`, there is no `n`, `rhs_dtype`, `transpose_a`,
 `transpose_b`, `alpha`, `beta`, or `use_scaling_factors`.
 `min_duration_s` is not supported and must remain `0.0` so that every host runs
 the same number of timed iterations (`num_runs`) before the cross-host checksum
