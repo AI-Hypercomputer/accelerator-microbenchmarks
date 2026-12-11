@@ -375,6 +375,31 @@ multiplication replicated on each device:
 [`configs/sample_configs/gemm_quantized.yaml`](../configs/sample_configs/gemm_quantized.yaml)
 </details>
 
+<a id="215-gemm-duty-cycle-gemm_duty_cycle-experimental"></a>
+#### 2.1.5 GEMM Duty Cycle (`gemm_duty_cycle`) [experimental]
+
+Runs the MXU at a target duty cycle: each timed run is one device loop of
+`gemms_per_run` x (GEMM, then calibrated elementwise idle steps). Before the
+warmup, the idle-step count (`num_elem_ops`) is calibrated by wall clock from
+the GEMM and idle-step times, re-measured in the target regime (with idle gaps
+the GEMM throttles less than back to back). Only GEMM FLOPs are counted.
+
+**Parameters:**
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `m`, `k`, `n` | `int` | `1024` | Matrix dimensions. |
+| `in_dtype`, `rhs_dtype`, `out_dtype` | `str` | `"bfloat16"`, `""`, `"bfloat16"` | As in `gemm`. |
+| `warmup_tries` | `int` | `2` | Warmup runs (overrides the section 1.1 default of `10`). |
+| `num_runs` | `int` | `5` | Timed runs (overrides the section 1.1 default of `10`). |
+| `duty_cycle` | `float` | `1.0` | Target fraction of time in the GEMM, in `[0.01, 1.0]`. |
+| `gemms_per_run` | `int` | `100` | Iterations per timed run. |
+
+**Reported Metrics:** `*_tflops_per_device` (average over the run),
+`*_active_tflops_per_device` (average / `duty_cycle`), `*_duty_cycle_pct`
+(share of the run at the calibrated GEMM speed; drops if the run throttles),
+`num_elem_ops`, `calibrated_gemm_us`, and `calibrated_elem_op_us`.
+
 ---
 
 <a id="22-hbm-memory-bandwidth-hbm"></a>

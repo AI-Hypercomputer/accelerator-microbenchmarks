@@ -2,6 +2,8 @@
 
 import abc
 import dataclasses
+import logging
+import time
 from typing import Any, Callable, Optional, Sequence, TypeVar
 from accelerator_microbenchmarks.core import base
 from accelerator_microbenchmarks.core import checksum
@@ -12,6 +14,7 @@ from accelerator_microbenchmarks.core import registry
 from accelerator_microbenchmarks.core import report
 from accelerator_microbenchmarks.kernels import quantized_matmul
 import jax
+from jax.experimental import multihost_utils
 import jax.numpy as jnp
 import numpy as np
 
@@ -37,6 +40,18 @@ _GEMM_DTYPES = tuple(
 def _compute_dtype(lhs_dtype: str, rhs_dtype: str) -> str:
   """The wider operand sets the MXU path (e.g. FP8 for FP8 x INT4)."""
   return str(max(lhs_dtype, rhs_dtype, key=dtypes.get_dtype_bits))
+
+
+def _gemm_bytes(
+    m: int, k: int, n: int, in_dtype: str, rhs_dtype: str, out_dtype: str
+) -> float:
+  """Algorithmic HBM bytes for A(m, k) @ B(k, n) -> OUT(m, n)."""
+  # Sub-byte dtypes (int4, float4_e2m1fn) are counted at their packed size.
+  return float(
+      m * k * dtypes.get_dtype_bytes(in_dtype)
+      + k * n * dtypes.get_dtype_bytes(rhs_dtype)
+      + m * n * dtypes.get_dtype_bytes(out_dtype)
+  )
 
 
 @dataclasses.dataclass
@@ -83,8 +98,8 @@ class MatmulShapeParams(base.BaseBenchmarkParams):
 
 
 @dataclasses.dataclass
-class GemmParams(MatmulShapeParams):
-  """Configuration parameters for GEMM benchmark."""
+class RhsDtypeMatmulParams(MatmulShapeParams):
+  """MatmulShapeParams with an optional separate RHS (`B`) operand dtype."""
 
   # <= 32-bit numeric dtypes (see `_GEMM_DTYPES`).
   DTYPE_CONSTRAINTS = {
@@ -102,6 +117,17 @@ class GemmParams(MatmulShapeParams):
           )
       },
   )
+
+  def __post_init__(self):
+    if not self.rhs_dtype:
+      self.rhs_dtype = self.in_dtype
+    super().__post_init__()
+
+
+@dataclasses.dataclass
+class GemmParams(RhsDtypeMatmulParams):
+  """Configuration parameters for GEMM benchmark."""
+
   use_scaling_factors: bool = dataclasses.field(
       default=False,
       metadata={"help": "Apply row-wise/column-wise FP8 scaling factors."},
@@ -123,11 +149,6 @@ class GemmParams(MatmulShapeParams):
       metadata={"help": "Scalar multiplier"
                         " for accumulator matrix C (beta * C)."},
   )
-
-  def __post_init__(self):
-    if not self.rhs_dtype:
-      self.rhs_dtype = self.in_dtype
-    super().__post_init__()
 
 
 TGemmConfig = TypeVar("TGemmConfig", bound=base.BaseBenchmarkParams)
@@ -408,26 +429,29 @@ class GeneralizedGemmBenchmark(BaseGemmBenchmark[TGemmParams]):
 
   def get_total_bytes(self) -> float:
     m, k, n = self.config.m, self.config.k, self.config.n
-    # Sub-byte dtypes (int4, float4_e2m1fn) are counted at their packed size.
-    in_itemsize = dtypes.get_dtype_bytes(self.config.in_dtype)
-    rhs_itemsize = dtypes.get_dtype_bytes(self.config.rhs_dtype)
-    out_itemsize = dtypes.get_dtype_bytes(self.config.out_dtype)
-
-    # Base memory traffic: Load A (M x K) and B (K x N), Store Out (M x N)
-    bytes_a = m * k * in_itemsize
-    bytes_b = k * n * rhs_itemsize
-    bytes_out = m * n * out_itemsize
-
-    # Optional memory traffic: Load C (M x N) when accumulator matrix is used (beta != 0.0).
-    bytes_c = m * n * out_itemsize if self.config.beta != 0.0 else 0
+    base_bytes = _gemm_bytes(
+        m,
+        k,
+        n,
+        self.config.in_dtype,
+        self.config.rhs_dtype,
+        self.config.out_dtype,
+    )
+    # Optional memory traffic: Load C (M x N) when accumulator matrix is used
+    # (beta != 0.0).
+    bytes_c = (
+        m * n * dtypes.get_dtype_bytes(self.config.out_dtype)
+        if self.config.beta != 0.0
+        else 0.0
+    )
     # Optional memory traffic: Load float32 SF0 (M x 1) and SF1 (1 x N).
     bytes_sf = (
         (m + n) * dtypes.get_dtype_bytes(_SCALE_DTYPE)
         if self.config.use_scaling_factors
-        else 0
+        else 0.0
     )
 
-    return float(bytes_a + bytes_b + bytes_out + bytes_c + bytes_sf)
+    return float(base_bytes + bytes_c + bytes_sf)
 
   def get_total_flops(self) -> float:
     m, k, n = self.config.m, self.config.k, self.config.n
@@ -1229,3 +1253,324 @@ class QuantizedGemmBenchmark(BaseGemmBenchmark[QuantizedGemmParams]):
   def get_total_flops(self) -> float:
     m, k, n = self.config.m, self.config.k, self.config.n
     return float(2 * m * n * k)
+
+
+_DUTY_CYCLE_DELAY_SHAPE = (256, 256)  # f32 tensor updated by the idle steps.
+_CALIBRATION_GEMMS = 20
+_CALIBRATION_ELEM_OPS = 1000
+_MIN_CALIBRATION_PROBE_S = 0.01  # Target diff duration above host jitter.
+_MAX_CALIBRATION_DOUBLINGS = 6
+
+
+@dataclasses.dataclass
+class GemmDutyCycleParams(RhsDtypeMatmulParams):
+  """Parameters for the GEMM duty-cycle benchmark."""
+
+  warmup_tries: int = dataclasses.field(
+      default=2, metadata={"min": 0, "help": "Warmup runs."}
+  )
+  num_runs: int = dataclasses.field(
+      default=5, metadata={"min": 0, "help": "Timed runs."}
+  )
+  duty_cycle: float = dataclasses.field(
+      default=1.0,
+      metadata={
+          "min": 0.01,
+          "max": 1.0,
+          "help": "Target fraction of time spent in the GEMM.",
+      },
+  )
+  gemms_per_run: int = dataclasses.field(
+      default=100,
+      metadata={"min": 1, "help": "GEMM + idle iterations per timed run."},
+  )
+
+
+def make_duty_cycle_fn(
+    mesh: jax.sharding.Mesh, out_dtype: Any
+) -> Callable[..., jax.Array]:
+  """Returns jitted `(a, b, num_gemms, num_elem_ops) -> carry`.
+
+  Each device runs `num_gemms` iterations of a GEMM followed by `num_elem_ops`
+  elementwise steps seeded from the GEMM result. Optimization barriers keep XLA
+  from hoisting the GEMM, overlapping it with the idle steps, or computing only
+  the element the idle steps read. The loop bounds are traced, so calibration
+  and timed runs share one executable.
+  """
+  pspec = jax.sharding.PartitionSpec
+
+  def per_device(a, b, num_gemms, num_elem_ops):
+    def gemm_step(state):
+      i, carry = state
+      a_i, b_i, carry = jax.lax.optimization_barrier((a, b, carry))
+      res = jax.lax.dot_general(
+          a_i,
+          b_i,
+          dimension_numbers=(((1,), (0,)), ((), ())),
+          preferred_element_type=out_dtype,
+      )
+      res = jax.lax.optimization_barrier(res)
+      delay = (
+          jnp.zeros(_DUTY_CYCLE_DELAY_SHAPE, jnp.float32)
+          + res[0, 0].astype(jnp.float32) * 1e-20
+          + carry
+      )
+      delay = jax.lax.fori_loop(0, num_elem_ops, lambda _, r: r + 1.0, delay)
+      return i + 1, delay[0, 0] * 1e-20
+
+    with jax.named_scope(constants.MARKER):
+      _, carry = jax.lax.while_loop(
+          lambda state: state[0] < num_gemms,
+          gemm_step,
+          (jnp.int32(0), jnp.float32(0.0)),
+      )
+    return carry.reshape(1)
+
+  return jax.jit(
+      jax.shard_map(
+          per_device,
+          mesh=mesh,
+          in_specs=(pspec(),) * 4,
+          out_specs=pspec(tuple(mesh.axis_names)),
+          check_vma=False,
+      )
+  )
+
+
+def calibrate_num_elem_ops(
+    gemm_s: float, elem_op_s: float, duty_cycle: float
+) -> int:
+  """Idle steps per GEMM for `duty_cycle` (0 at 100%, else at least 1)."""
+  if duty_cycle <= 0:
+    raise ValueError(f"duty_cycle must be positive, got {duty_cycle}.")
+  if duty_cycle >= 1.0:
+    return 0
+  if gemm_s <= 0:
+    raise ValueError(f"gemm_s must be positive, got {gemm_s}.")
+  if elem_op_s <= 0:
+    raise ValueError(f"elem_op_s must be positive, got {elem_op_s}.")
+  return max(1, round(gemm_s * (1.0 - duty_cycle) / duty_cycle / elem_op_s))
+
+
+@registry.benchmark_registry.register("gemm_duty_cycle", is_experimental=True)
+class GemmDutyCycleBenchmark(BaseGemmBenchmark[GemmDutyCycleParams]):
+  """[EXPERIMENTAL] GEMM at a target duty cycle (GEMM, then elementwise idle).
+
+  `*_tflops_per_device` is the average over the run, `*_active_tflops_per_device`
+  is that / `duty_cycle`, and `*_duty_cycle_pct` is the share of the run the
+  GEMMs take at their calibrated speed (it drops if the run throttles).
+  """
+
+  Config = GemmDutyCycleParams
+  requires_ici: bool = False
+  REPORT_SCHEMA: Sequence[tuple[str, Callable[[Any], str]]] = (
+      ("in_dtype", report.format_str),
+      ("rhs_dtype", report.format_str),
+      ("out_dtype", report.format_str),
+      ("m", report.format_str),
+      ("k", report.format_str),
+      ("n", report.format_str),
+      ("duty_cycle", report.format_2f),
+      ("gemms_per_run", report.format_str),
+      ("num_elem_ops", report.format_str),
+      ("calibrated_gemm_us", report.format_2f),
+      ("calibrated_elem_op_us", report.format_4f),
+      ("total_flops", report.format_2f),
+      ("wall_clock_p50_ms", report.format_4f),
+      ("wall_clock_tflops_per_device", report.format_2f),
+      ("wall_clock_tflops_per_chip", report.format_2f),
+      ("wall_clock_duty_cycle_pct", report.format_2f),
+      ("wall_clock_active_tflops_per_device", report.format_2f),
+      ("xprof_p50_ms", report.format_4f),
+      ("xprof_tflops_per_device", report.format_2f),
+      ("xprof_tflops_per_chip", report.format_2f),
+      ("xprof_duty_cycle_pct", report.format_2f),
+      ("xprof_active_tflops_per_device", report.format_2f),
+  )
+
+  def __init__(self, *args, **kwargs):
+    super().__init__(*args, **kwargs)
+    self._num_elem_ops: int | None = None
+    self._gemm_s: float | None = None
+    self._elem_op_s: float | None = None
+
+  def setup(self):
+    if self.mesh is None:
+      raise ValueError("Mesh not initialized.")
+    self._jit_fn = make_duty_cycle_fn(
+        self.mesh,
+        dtypes.parse_dtype(self.config.out_dtype),
+    )
+
+  def get_run_identifier(self) -> str:
+    c = self.config
+    return (
+        f"m_{c.m}_k_{c.k}_n_{c.n}_{c.in_dtype}_x_{c.rhs_dtype}_to_"
+        f"{c.out_dtype}_duty_{c.duty_cycle}_gemms_{c.gemms_per_run}"
+    )
+
+  def _scalar(self, value: int) -> jax.Array:
+    assert self.mesh is not None
+    return jax.device_put(
+        np.int32(value),
+        jax.sharding.NamedSharding(self.mesh, jax.sharding.PartitionSpec()),
+    )
+
+  def _time_loop(self, a, b, num_gemms: int, num_elem_ops: int) -> float:
+    """Best wall-clock seconds of 3 runs, process 0's value on every host."""
+    assert self._jit_fn is not None
+    args = (a, b, self._scalar(num_gemms), self._scalar(num_elem_ops))
+    jax.block_until_ready(self._jit_fn(*args))
+    best_s = float("inf")
+    for _ in range(3):
+      start_s = time.perf_counter()
+      jax.block_until_ready(self._jit_fn(*args))
+      best_s = min(best_s, time.perf_counter() - start_s)
+    # Every host must run the same loop bounds.
+    if jax.process_count() > 1:
+      best_s = float(multihost_utils.broadcast_one_to_all(np.float64(best_s)))
+    return best_s
+
+  def _calibrate(self, a, b) -> None:
+    """Sets `_gemm_s`, `_elem_op_s` and `_num_elem_ops` via wall-clock diffs.
+
+    Uses wall-clock timing (instead of XProf traces) so calibration works when
+    `xprof_timing=False` and on CPU without 4 profiler trace round-trips per
+    case. Adaptively doubles probe counts on small shapes so the measured
+    differences stay well above host dispatch jitter.
+
+    Args:
+      a: Replicated LHS operand tensor.
+      b: Replicated RHS operand tensor.
+
+    Raises:
+      RuntimeError: If a first-pass calibration difference is still
+        non-positive after adaptive doubling.
+    """
+    n = _CALIBRATION_GEMMS
+    t_n = self._time_loop(a, b, n, 0)
+    t_2n = self._time_loop(a, b, 2 * n, 0)
+    for _ in range(_MAX_CALIBRATION_DOUBLINGS):
+      if t_2n - t_n >= _MIN_CALIBRATION_PROBE_S:
+        break
+      n *= 2
+      t_n = t_2n
+      t_2n = self._time_loop(a, b, 2 * n, 0)
+    # The difference cancels the fixed dispatch overhead.
+    gemm_s = (t_2n - t_n) / n
+    if gemm_s <= 0:
+      raise RuntimeError(
+          f"Calibration measured non-positive GEMM time ({gemm_s:.3e}s); "
+          "increase matrix size or _CALIBRATION_GEMMS."
+      )
+    self._gemm_s = gemm_s
+    if self.config.duty_cycle >= 1.0:
+      self._num_elem_ops = 0
+      return
+    # Measure idle-step time at num_gemms=1 so multi-GEMM throttling does not
+    # bias the difference.
+    e = _CALIBRATION_ELEM_OPS
+    t_e = self._time_loop(a, b, 1, e)
+    t_2e = self._time_loop(a, b, 1, 2 * e)
+    for _ in range(_MAX_CALIBRATION_DOUBLINGS):
+      if t_2e - t_e >= _MIN_CALIBRATION_PROBE_S:
+        break
+      e *= 2
+      t_e = t_2e
+      t_2e = self._time_loop(a, b, 1, 2 * e)
+    elem_op_s = (t_2e - t_e) / e
+    if elem_op_s <= 0:
+      raise RuntimeError(
+          f"Calibration measured non-positive idle-step time "
+          f"({elem_op_s:.3e}s); increase _CALIBRATION_ELEM_OPS."
+      )
+    self._elem_op_s = elem_op_s
+    k = calibrate_num_elem_ops(
+        self._gemm_s, self._elem_op_s, self.config.duty_cycle
+    )
+    # Re-measure GEMM time at fixed k (same duty cycle) by differencing 2n vs n
+    # outer iterations: cancels dispatch overhead without mixing duty cycles.
+    t_nk = self._time_loop(a, b, n, k)
+    t_2nk = self._time_loop(a, b, 2 * n, k)
+    gemm_s_2 = (t_2nk - t_nk) / n - k * self._elem_op_s
+    if gemm_s_2 > 0:
+      self._gemm_s = gemm_s_2
+      k = calibrate_num_elem_ops(
+          gemm_s_2, self._elem_op_s, self.config.duty_cycle
+      )
+    else:
+      logging.warning(
+          "Second-pass duty-cycle calibration produced non-positive GEMM time "
+          "(gemm_s=%.3e); keeping first-pass calibration (num_elem_ops=%d).",
+          gemm_s_2,
+          k,
+      )
+    self._num_elem_ops = k
+
+  def generate_inputs(self) -> tuple[jax.Array, ...]:
+    if self.mesh is None:
+      raise ValueError("Mesh not initialized.")
+    c = self.config
+    k1, k2 = jax.random.split(jax.random.PRNGKey(c.seed), 2)
+    a = self._replicated_sample(
+        _sample_operand, k1, (c.m, c.k), dtypes.parse_dtype(c.in_dtype)
+    )
+    b = self._replicated_sample(
+        _sample_operand, k2, (c.k, c.n), dtypes.parse_dtype(c.rhs_dtype)
+    )
+    self._calibrate(a, b)
+    assert self._num_elem_ops is not None
+    return (
+        a,
+        b,
+        self._scalar(c.gemms_per_run),
+        self._scalar(self._num_elem_ops),
+    )
+
+  def run_op(self, *args) -> jax.Array:
+    if self._jit_fn is None:
+      raise ValueError("JIT function not initialized.")
+    return self._jit_fn(*args)
+
+  def match_xprof_op_fallback(self, event):
+    del event  # Only the MARKER-scoped loop includes the idle time.
+    return False
+
+  def get_compute_dtype(self) -> str:
+    """Return the primary data type used for compute math, to determine peak TFLOPS."""
+    return _compute_dtype(self.config.in_dtype, self.config.rhs_dtype)
+
+  def get_total_bytes(self) -> float:
+    c = self.config
+    return float(
+        c.gemms_per_run
+        * _gemm_bytes(c.m, c.k, c.n, c.in_dtype, c.rhs_dtype, c.out_dtype)
+    )
+
+  def get_total_flops(self) -> float:
+    c = self.config
+    return float(c.gemms_per_run * 2 * c.m * c.n * c.k)
+
+  def get_workload_metadata(self) -> dict[str, Any]:
+    us = lambda s: s * 1e6 if s is not None else None
+    return {
+        **super().get_workload_metadata(),
+        "num_elem_ops": self._num_elem_ops,
+        "calibrated_gemm_us": us(self._gemm_s),
+        "calibrated_elem_op_us": us(self._elem_op_s),
+    }
+
+  def calculate_throughput_metrics(
+      self, latency_ms: float, prefix: constants.TimingDomain
+  ) -> dict[str, Any]:
+    metrics = super().calculate_throughput_metrics(latency_ms, prefix)
+    latency_s = latency_ms / 1000.0
+    metrics[f"{prefix}_duty_cycle_pct"] = (
+        self.config.gemms_per_run * self._gemm_s / latency_s * 100.0
+        if self._gemm_s and latency_s > 0
+        else None
+    )
+    metrics[f"{prefix}_active_tflops_per_device"] = (
+        metrics[f"{prefix}_tflops_per_device"] / self.config.duty_cycle
+    )
+    return metrics
