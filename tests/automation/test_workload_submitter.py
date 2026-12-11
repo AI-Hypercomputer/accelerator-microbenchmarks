@@ -27,7 +27,7 @@ from automation import utils
 from automation import workload_submitter
 import yaml
 
-_CONFIG_DIR = str(pathlib.Path(__file__).parent.parent / "configs" / "tpu7x")
+_CONFIG_DIR = str(pathlib.Path(__file__).parents[2] / "configs" / "tpu7x")
 
 
 def _render_manifest(topology, config_rel_path, **kwargs):
