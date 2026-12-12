@@ -1451,6 +1451,41 @@ class QuantizedGemmBenchmarkTest(parameterized.TestCase):
     )
     self.assertEqual(self.bm.get_total_bytes(), 28672.0)
 
+    # Sub-channel weight-offline (subchannel_size=128, FP8 x INT4):
+    # dequantize=False omits w_scales (65536 + 32768 + 16384 = 114688), while
+    # dequantize=True adds [K // subchannel_size, 1, N] f32 w_scales
+    # (4 * 128 * 4 = 2048 -> 116736).
+    self._setup_benchmark(
+        m=64,
+        k=512,
+        n=128,
+        subchannel_size=128,
+        rhs_quant_dtype="int4",
+        prequantize_rhs=True,
+        dequantize=False,
+    )
+    self.assertEqual(self.bm.get_total_bytes(), 114688.0)
+    self._setup_benchmark(
+        m=64,
+        k=512,
+        n=128,
+        subchannel_size=128,
+        rhs_quant_dtype="int4",
+        prequantize_rhs=True,
+        dequantize=True,
+    )
+    self.assertEqual(self.bm.get_total_bytes(), 116736.0)
+    self._setup_benchmark(
+        m=64,
+        k=512,
+        n=128,
+        subchannel_size=128,
+        rhs_quant_dtype="int4",
+        prequantize_rhs=False,
+        dequantize=True,
+    )
+    self.assertEqual(self.bm.get_total_bytes(), 212992.0)
+
   @parameterized.product(
       (
           dict(
@@ -1544,6 +1579,7 @@ class QuantizedGemmBenchmarkTest(parameterized.TestCase):
     for key in ("selected_block_m", "selected_block_k", "selected_block_n"):
       self.assertIn(key, meta)
       self.assertGreater(meta[key], 0)
+    self.assertIsInstance(meta["selected_cache_lhs"], bool)
     for key in ("block_m", "block_k", "block_n"):
       self.assertNotIn(key, meta)
     test_report_utils.assert_schema_matches_output(
@@ -1556,6 +1592,7 @@ class QuantizedGemmBenchmarkTest(parameterized.TestCase):
             "selected_block_m",
             "selected_block_k",
             "selected_block_n",
+            "selected_cache_lhs",
         },
     )
 
@@ -1671,6 +1708,7 @@ class QuantizedGemmBenchmarkTest(parameterized.TestCase):
       self.assertEqual(meta["selected_block_m"], 64)
       self.assertEqual(meta["selected_block_k"], 256)
       self.assertEqual(meta["selected_block_n"], 128)
+      self.assertTrue(meta["selected_cache_lhs"])
       a, b = self.bm.generate_inputs()
       out = self.bm.run_op(a, b)
       self.assertEqual(out.shape, (128, 256))
@@ -1752,12 +1790,6 @@ class QuantizedGemmBenchmarkTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, "0 < subchannel_size < k"):
       matmul.QuantizedGemmParams(m=128, k=512, n=256, subchannel_size=512)
     with self.assertRaisesRegex(
-        ValueError, "not supported with subchannel_size"
-    ):
-      matmul.QuantizedGemmParams(
-          m=128, k=512, n=256, subchannel_size=128, prequantize_rhs=True
-      )
-    with self.assertRaisesRegex(
         ValueError, "0 < subchannel_size < k and divide"
     ):
       matmul.QuantizedGemmParams(m=128, k=512, n=256, subchannel_size=100)
@@ -1785,21 +1817,140 @@ class QuantizedGemmBenchmarkTest(parameterized.TestCase):
       matmul.QuantizedGemmParams(
           m=128, k=512, n=256, subchannel_size=128, block_m=64
       )
-    self._setup_benchmark(
-        m=4096,
-        k=4096,
-        n=4096,
-        subchannel_size=128,
-        block_m=4096,
-        block_k=4096,
-        block_n=4096,
-    )
     with self.assertRaisesRegex(ValueError, "exceeding usable budget"):
-      jax.eval_shape(
-          self.bm.run_op,
-          jax.ShapeDtypeStruct((4096, 4096), jnp.bfloat16),
-          jax.ShapeDtypeStruct((4096, 4096), jnp.bfloat16),
+      self._setup_benchmark(
+          m=4096,
+          k=4096,
+          n=4096,
+          subchannel_size=128,
+          block_m=4096,
+          block_k=4096,
+          block_n=4096,
       )
+
+  @parameterized.named_parameters(
+      ("dynamic_dequant", "dynamic", True),
+      ("dynamic_no_dequant", "dynamic", False),
+      ("static_dequant", "static", True),
+  )
+  def test_blockwise_pallas_online_and_weight_offline_parity(
+      self, scaling, dequantize
+  ):
+    """Tests Pallas sub-channel online vs weight-offline parity and decode M."""
+    with mock.patch.object(
+        quantized_matmul,
+        "quantized_matmul",
+        functools.partial(quantized_matmul.quantized_matmul, interpret=True),
+    ):
+      self._setup_benchmark(
+          m=16,
+          k=512,
+          n=256,
+          subchannel_size=128,
+          block_m=16,
+          block_k=256,
+          block_n=128,
+          rhs_quant_dtype="int4",
+          scaling=scaling,
+          dequantize=dequantize,
+          prequantize_rhs=False,
+      )
+      a_on, b_on = self.bm.generate_inputs()
+      out_online = self.bm.run_op(a_on, b_on)
+
+      self._setup_benchmark(
+          m=16,
+          k=512,
+          n=256,
+          subchannel_size=128,
+          block_m=16,
+          block_k=256,
+          block_n=128,
+          rhs_quant_dtype="int4",
+          scaling=scaling,
+          dequantize=dequantize,
+          prequantize_rhs=True,
+      )
+      expected_run_id = (
+          f"m_16_k_512_n_256_bfloat16_to_float8_e4m3fn_rhs_int4_{scaling}"
+          "_out_bfloat16_sc128_bm16_bk256_bn128"
+          f"{'_dequant' if dequantize else ''}_weight_offline"
+      )
+      self.assertEqual(self.bm.get_run_identifier(), expected_run_id)
+      meta = self.bm.get_workload_metadata()
+      self.assertEqual(
+          (
+              meta["selected_block_m"],
+              meta["selected_block_k"],
+              meta["selected_block_n"],
+          ),
+          (16, 256, 128),
+      )
+      self.assertFalse(meta["selected_cache_lhs"])
+      offline_inputs = self.bm.generate_inputs()
+      self.assertLen(offline_inputs, 3)
+      self.assertEqual(offline_inputs[1].dtype, jnp.int4)
+      self.assertEqual(offline_inputs[2].shape, (4, 1, 256))
+      if scaling == "static":
+        np.testing.assert_array_equal(
+            np.asarray(offline_inputs[2]),
+            np.full((4, 1, 256), 0.5, dtype=np.float32),
+        )
+      out_offline = self.bm.run_op(*offline_inputs)
+      np.testing.assert_array_equal(
+          np.asarray(out_offline, dtype=np.float32),
+          np.asarray(out_online, dtype=np.float32),
+      )
+
+  def test_blockwise_pallas_auto_tiling_forwards_weight_offline_flags(self):
+    """Tests _resolve_pallas_blocks forwards prequantize_rhs and dequantize."""
+    with mock.patch.object(
+        quantized_matmul,
+        "default_quantized_matmul_blocks",
+        wraps=quantized_matmul.default_quantized_matmul_blocks,
+    ) as mock_default:
+      self._setup_benchmark(
+          m=4096,
+          k=16384,
+          n=16384,
+          subchannel_size=512,
+          rhs_quant_dtype="int4",
+          prequantize_rhs=True,
+          dequantize=True,
+      )
+      meta = self.bm.get_workload_metadata()
+      self.assertEqual(
+          (
+              meta["selected_block_m"],
+              meta["selected_block_k"],
+              meta["selected_block_n"],
+          ),
+          (512, 2048, 4096),
+      )
+      self.assertTrue(meta["selected_cache_lhs"])
+      mock_default.assert_called_once_with(
+          4096,
+          16384,
+          16384,
+          sc_size=512,
+          in_dtype=jnp.dtype(jnp.bfloat16),
+          out_dtype=jnp.dtype(jnp.bfloat16),
+          quant_dtype=jnp.dtype(jnp.float8_e4m3fn),
+          prequantize_rhs=True,
+          rhs_quant_dtype=jnp.dtype(jnp.int4),
+          dequantize=True,
+          dynamic=True,
+      )
+      self._setup_benchmark(
+          m=4096,
+          k=16384,
+          n=16384,
+          subchannel_size=512,
+          rhs_quant_dtype="int4",
+          prequantize_rhs=True,
+          scaling="static",
+      )
+      self.assertFalse(self.bm.get_workload_metadata()["selected_cache_lhs"])
 
 
 if __name__ == "__main__":
