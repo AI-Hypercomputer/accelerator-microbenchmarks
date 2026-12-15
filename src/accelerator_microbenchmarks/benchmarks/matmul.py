@@ -1066,10 +1066,24 @@ class QuantizedGemmBenchmark(BaseGemmBenchmark[QuantizedGemmParams]):
   )
 
   _resolved_blocks: tuple[int, int, int] | None = None
+  _selected_cache_lhs: bool | None = None
 
   def get_compute_dtype(self) -> str:
     """Returns the LHS quantized dtype, which determines the MXU peak TFLOPS."""
     return str(self.config.quant_dtype)
+
+  def _pallas_kernel_kwargs(self) -> dict[str, Any]:
+    """Returns shared Pallas kwargs for tiling, validation, and execution."""
+    cfg = self.config
+    return {
+        "sc_size": cfg.subchannel_size,
+        "out_dtype": dtypes.parse_dtype(cfg.out_dtype),
+        "quant_dtype": dtypes.parse_dtype(cfg.quant_dtype),
+        "prequantize_rhs": cfg.prequantize_rhs,
+        "rhs_quant_dtype": dtypes.parse_dtype(cfg.rhs_quant_dtype),
+        "dequantize": cfg.dequantize,
+        "dynamic": cfg.scaling == QuantScaling.DYNAMIC,
+    }
 
   def _resolve_pallas_blocks(self) -> tuple[int, int, int]:
     """Resolves `(block_m, block_k, block_n)` for Pallas sub-channel mode."""
@@ -1082,27 +1096,34 @@ class QuantizedGemmBenchmark(BaseGemmBenchmark[QuantizedGemmParams]):
         cfg.m,
         cfg.k,
         cfg.n,
-        sc_size=cfg.subchannel_size,
         in_dtype=dtypes.parse_dtype(cfg.in_dtype),
-        out_dtype=dtypes.parse_dtype(cfg.out_dtype),
-        prequantize_rhs=cfg.prequantize_rhs,
-        rhs_quant_dtype=dtypes.parse_dtype(cfg.rhs_quant_dtype),
-        dequantize=cfg.dequantize,
+        **self._pallas_kernel_kwargs(),
+    )
+
+  def _resolve_selected_cache_lhs(self, bm: int, bk: int, bn: int) -> bool:
+    """Returns whether cross-N-tile LHS caching is active for the blocks."""
+    cfg = self.config
+    return quantized_matmul.validate_quantized_matmul_blocks(
+        cfg.m,
+        cfg.k,
+        cfg.n,
+        block_m=bm,
+        block_k=bk,
+        block_n=bn,
+        in_dtype=dtypes.parse_dtype(cfg.in_dtype),
+        **self._pallas_kernel_kwargs(),
     )
 
   def setup(self):
     if self.mesh is None:
       raise ValueError("Mesh not initialized.")
     cfg = self.config
-    quant_dtype = dtypes.parse_dtype(cfg.quant_dtype)
-    rhs_quant_dtype = dtypes.parse_dtype(cfg.rhs_quant_dtype)
-    out_dtype = dtypes.parse_dtype(cfg.out_dtype)
 
     if cfg.subchannel_size > 0:
       bm, bk, bn = self._resolve_pallas_blocks()
       self._resolved_blocks = (bm, bk, bn)
-      sc_size = cfg.subchannel_size
-      is_dynamic = cfg.scaling == QuantScaling.DYNAMIC
+      self._selected_cache_lhs = self._resolve_selected_cache_lhs(bm, bk, bn)
+      kernel_kwargs = self._pallas_kernel_kwargs()
       replicated = jax.sharding.PartitionSpec(None, None)
 
       def per_device_pallas_fn(a, b_or_qb, sf_b=None):
@@ -1110,17 +1131,11 @@ class QuantizedGemmBenchmark(BaseGemmBenchmark[QuantizedGemmParams]):
           return quantized_matmul.quantized_matmul(
               a,
               b_or_qb,
-              sc_size=sc_size,
               block_m=bm,
               block_k=bk,
               block_n=bn,
-              quant_dtype=quant_dtype,
-              rhs_quant_dtype=rhs_quant_dtype,
-              out_dtype=out_dtype,
-              prequantize_rhs=cfg.prequantize_rhs,
               w_scales=sf_b if cfg.uses_w_scales else None,
-              dynamic=is_dynamic,
-              dequantize=cfg.dequantize,
+              **kernel_kwargs,
           )
 
       in_specs = (
@@ -1140,6 +1155,10 @@ class QuantizedGemmBenchmark(BaseGemmBenchmark[QuantizedGemmParams]):
       return
 
     self._resolved_blocks = None
+    self._selected_cache_lhs = None
+    quant_dtype = dtypes.parse_dtype(cfg.quant_dtype)
+    rhs_quant_dtype = dtypes.parse_dtype(cfg.rhs_quant_dtype)
+    out_dtype = dtypes.parse_dtype(cfg.out_dtype)
     both_int = jnp.issubdtype(quant_dtype, jnp.integer) and jnp.issubdtype(
         rhs_quant_dtype, jnp.integer
     )
@@ -1217,6 +1236,11 @@ class QuantizedGemmBenchmark(BaseGemmBenchmark[QuantizedGemmParams]):
       metadata["selected_block_m"] = bm
       metadata["selected_block_k"] = bk
       metadata["selected_block_n"] = bn
+      metadata["selected_cache_lhs"] = (
+          self._selected_cache_lhs
+          if self._selected_cache_lhs is not None
+          else self._resolve_selected_cache_lhs(bm, bk, bn)
+      )
     return metadata
 
   def generate_inputs(self) -> tuple[Any, ...]:

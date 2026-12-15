@@ -336,7 +336,9 @@ multiplication replicated on each device:
     `float32` scales when `dequantize=True`, under `prequantize_rhs=True`), MXU
     dots, in-loop `(dot * sf_a) * sf_b` rescaling, and `float32` accumulation
     stay in VMEM without materializing 3D reshapes or quantized intermediates in
-    HBM.
+    HBM; with dynamic scaling, when `N` splits across multiple tiles and VMEM
+    permits, quantized LHS sub-blocks may be cached in VMEM across `N` tiles to
+    skip repeated LHS quantization (and LHS HBM reloads when `K` is tiled).
 - **FLOPs & Traffic**: `total_flops = 2 × M × N × K` (in-scope quant/dequant
     cost is reflected in latency only); algorithmic HBM bytes =
     `M × K × in_bytes + K × N × rhs_bytes + scale_bytes + M × N × out_bytes`
@@ -375,8 +377,9 @@ multiplication replicated on each device:
 `roofline_tflops_limit_per_device = min(peak_tflops, intensity × peak_hbm_bw /
 1000)` with `peak_tflops` keyed by `quant_dtype`), plus `quant_dtype`,
 `rhs_quant_dtype`, `subchannel_size` (and `selected_block_m`,
-`selected_block_k`, `selected_block_n` in workload metadata when
-`subchannel_size > 0`), `prequantize_rhs`, `scaling`, and `dequantize`.
+`selected_block_k`, `selected_block_n`, `selected_cache_lhs` in workload
+metadata when `subchannel_size > 0`), `prequantize_rhs`, `scaling`, and
+`dequantize`.
 
 **Example Config (`tpums benchmark run-config`):**
 [`configs/sample_configs/gemm_quantized.yaml`](../configs/sample_configs/gemm_quantized.yaml)

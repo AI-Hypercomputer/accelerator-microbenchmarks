@@ -1583,6 +1583,7 @@ class QuantizedGemmBenchmarkTest(parameterized.TestCase):
     for key in ("selected_block_m", "selected_block_k", "selected_block_n"):
       self.assertIn(key, meta)
       self.assertGreater(meta[key], 0)
+    self.assertIsInstance(meta["selected_cache_lhs"], bool)
     for key in ("block_m", "block_k", "block_n"):
       self.assertNotIn(key, meta)
     test_report_utils.assert_schema_matches_output(
@@ -1595,6 +1596,7 @@ class QuantizedGemmBenchmarkTest(parameterized.TestCase):
             "selected_block_m",
             "selected_block_k",
             "selected_block_n",
+            "selected_cache_lhs",
         },
     )
 
@@ -1710,6 +1712,7 @@ class QuantizedGemmBenchmarkTest(parameterized.TestCase):
       self.assertEqual(meta["selected_block_m"], 64)
       self.assertEqual(meta["selected_block_k"], 256)
       self.assertEqual(meta["selected_block_n"], 128)
+      self.assertTrue(meta["selected_cache_lhs"])
       a, b = self.bm.generate_inputs()
       out = self.bm.run_op(a, b)
       self.assertEqual(out.shape, (128, 256))
@@ -1818,20 +1821,15 @@ class QuantizedGemmBenchmarkTest(parameterized.TestCase):
       matmul.QuantizedGemmParams(
           m=128, k=512, n=256, subchannel_size=128, block_m=64
       )
-    self._setup_benchmark(
-        m=4096,
-        k=4096,
-        n=4096,
-        subchannel_size=128,
-        block_m=4096,
-        block_k=4096,
-        block_n=4096,
-    )
     with self.assertRaisesRegex(ValueError, "exceeding usable budget"):
-      jax.eval_shape(
-          self.bm.run_op,
-          jax.ShapeDtypeStruct((4096, 4096), jnp.bfloat16),
-          jax.ShapeDtypeStruct((4096, 4096), jnp.bfloat16),
+      self._setup_benchmark(
+          m=4096,
+          k=4096,
+          n=4096,
+          subchannel_size=128,
+          block_m=4096,
+          block_k=4096,
+          block_n=4096,
       )
 
   @parameterized.named_parameters(
@@ -1892,6 +1890,7 @@ class QuantizedGemmBenchmarkTest(parameterized.TestCase):
           ),
           (16, 256, 128),
       )
+      self.assertFalse(meta["selected_cache_lhs"])
       offline_inputs = self.bm.generate_inputs()
       self.assertLen(offline_inputs, 3)
       self.assertEqual(offline_inputs[1].dtype, jnp.int4)
@@ -1932,6 +1931,7 @@ class QuantizedGemmBenchmarkTest(parameterized.TestCase):
           ),
           (512, 2048, 4096),
       )
+      self.assertTrue(meta["selected_cache_lhs"])
       mock_default.assert_called_once_with(
           4096,
           16384,
@@ -1939,10 +1939,40 @@ class QuantizedGemmBenchmarkTest(parameterized.TestCase):
           sc_size=512,
           in_dtype=jnp.dtype(jnp.bfloat16),
           out_dtype=jnp.dtype(jnp.bfloat16),
+          quant_dtype=jnp.dtype(jnp.float8_e4m3fn),
           prequantize_rhs=True,
           rhs_quant_dtype=jnp.dtype(jnp.int4),
           dequantize=True,
+          dynamic=True,
       )
+      self._setup_benchmark(
+          m=4096,
+          k=16384,
+          n=16384,
+          subchannel_size=512,
+          rhs_quant_dtype="int4",
+          prequantize_rhs=True,
+          scaling="static",
+      )
+      self.assertFalse(self.bm.get_workload_metadata()["selected_cache_lhs"])
+    # Calling get_workload_metadata() before setup() still resolves cache state.
+    uninit_bm = matmul.QuantizedGemmBenchmark(
+        config=matmul.QuantizedGemmParams(
+            m=128,
+            k=512,
+            n=256,
+            in_dtype="bfloat16",
+            quant_dtype="float8_e4m3fn",
+            out_dtype="bfloat16",
+            subchannel_size=128,
+            block_m=64,
+            block_k=256,
+            block_n=128,
+        ),
+        hardware_spec=system.TPU7X_HARDWARE_SPEC,
+        mesh=self.mock_mesh,
+    )
+    self.assertTrue(uninit_bm.get_workload_metadata()["selected_cache_lhs"])
 
 
 if __name__ == "__main__":
