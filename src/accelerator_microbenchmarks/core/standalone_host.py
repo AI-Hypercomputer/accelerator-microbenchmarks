@@ -56,6 +56,20 @@ def _unset_env(name: str) -> None:
     print(f"standalone_host_init: unset {name} (was {previous!r})")
 
 
+def parse_libtpu_args(raw: str) -> dict[str, str | None]:
+  """Parses space-separated libtpu flags into an ordered name -> value map."""
+  flags: dict[str, str | None] = {}
+  for token in raw.split():
+    name, sep, value = token.partition("=")
+    flags[name] = value if sep else None
+  return flags
+
+
+def format_libtpu_args(flags: dict[str, str | None]) -> str:
+  """Formats a flag map back into a space-separated LIBTPU_INIT_ARGS string."""
+  return " ".join(k if v is None else f"{k}={v}" for k, v in flags.items())
+
+
 def configure_standalone_host() -> None:
   """Configures libtpu to initialize this host standalone.
 
@@ -68,12 +82,6 @@ def configure_standalone_host() -> None:
 
   # Merge into LIBTPU_INIT_ARGS by flag name so pre-existing values (e.g. from
   # op_flags.yaml) are overridden rather than duplicated or left in place.
-  flags: dict[str, str | None] = {}
-  for token in os.environ.get("LIBTPU_INIT_ARGS", "").split():
-    name, sep, value = token.partition("=")
-    flags[name] = value if sep else None
+  flags = parse_libtpu_args(os.environ.get("LIBTPU_INIT_ARGS", ""))
   flags.update(_STANDALONE_HOST_LIBTPU_FLAGS)
-  _set_env(
-      "LIBTPU_INIT_ARGS",
-      " ".join(k if v is None else f"{k}={v}" for k, v in flags.items()),
-  )
+  _set_env("LIBTPU_INIT_ARGS", format_libtpu_args(flags))

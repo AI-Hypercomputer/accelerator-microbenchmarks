@@ -82,6 +82,22 @@ class TestRunner(parameterized.TestCase):
         os.environ.get("LIBTPU_INIT_ARGS"), "--flag_a=true --flag_b=123"
     )
 
+  def test_set_xla_flags_preserves_existing_libtpu_init_args(self):
+    os.environ["LIBTPU_INIT_ARGS"] = "--existing_flag=true"
+    runner.set_xla_flags([{"name": "test_op_flags_only"}], self.flags_file_path)
+    self.assertEqual(
+        os.environ.get("LIBTPU_INIT_ARGS"),
+        "--flag_a=true --flag_b=123 --existing_flag=true",
+    )
+
+  def test_set_xla_flags_existing_libtpu_init_args_takes_precedence(self):
+    os.environ["LIBTPU_INIT_ARGS"] = "--flag_a=false"
+    runner.set_xla_flags([{"name": "test_op_flags_only"}], self.flags_file_path)
+    self.assertEqual(
+        os.environ.get("LIBTPU_INIT_ARGS"),
+        "--flag_a=false --flag_b=123",
+    )
+
   def test_set_xla_flags_dict_config(self):
     runner.set_xla_flags([{"name": "test_op_dict"}], self.flags_file_path)
     self.assertEqual(os.environ.get("LIBTPU_INIT_ARGS"), "--flag_c=false")

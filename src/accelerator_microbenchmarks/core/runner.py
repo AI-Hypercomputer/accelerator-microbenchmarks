@@ -141,7 +141,14 @@ def set_xla_flags(
         benchmark_configs, xla_flags_file_path=xla_flags_file_path
     )
   if flags_list:
-    os.environ["LIBTPU_INIT_ARGS"] = " ".join(flags_list)
+    # Merge by flag name so caller-supplied LIBTPU_INIT_ARGS win over op_flags.
+    merged = standalone_host.parse_libtpu_args(" ".join(flags_list))
+    merged.update(
+        standalone_host.parse_libtpu_args(
+            os.environ.get("LIBTPU_INIT_ARGS", "")
+        )
+    )
+    os.environ["LIBTPU_INIT_ARGS"] = standalone_host.format_libtpu_args(merged)
     print(f"Set LIBTPU_INIT_ARGS: {os.environ['LIBTPU_INIT_ARGS']}")
   for k, v in env_dict.items():
     os.environ[k] = str(v)
@@ -213,7 +220,7 @@ def run_benchmarks(
         xla_flags_file_path=xla_flags_file_path,
     )
   # Optional standalone single-host init. Must follow set_xla_flags (which
-  # replaces LIBTPU_INIT_ARGS) and precede any JAX device call.
+  # merges into LIBTPU_INIT_ARGS) and precede any JAX device call.
   if standalone_host_init:
     # Without SliceBuilder neither intra- nor inter-host ICI links are
     # configured, so benchmarks that need ICI would hang or fail: reject them
