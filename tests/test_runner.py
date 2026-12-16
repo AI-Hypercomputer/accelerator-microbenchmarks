@@ -300,6 +300,18 @@ class TestRunner(parameterized.TestCase):
     init_args = os.environ.get("LIBTPU_INIT_ARGS")
     self.assertIsNotNone(init_args)
     self.assertIn("--xla_tpu_enable_reduce_scatter_offload_tracing=true", init_args)
+    self.assertIn(
+        "--xla_tpu_enable_sparse_core_hierarchical_reduce_scatter=true",
+        init_args,
+    )
+    self.assertIn(
+        "--xla_tpu_enable_reduce_scatter_span_buffer_utilization_optimization"
+        "=true",
+        init_args,
+    )
+    self.assertIn(
+        "--xla_tpu_enable_3d_reduce_scatter_decomposer=false", init_args
+    )
 
   def test_set_xla_flags_copybara_path(self):
     """Verifies that set_xla_flags works with the path used post-copybara."""

@@ -49,6 +49,11 @@ reduce_scatter:
     - "--xla_tpu_dvfs_p_state=7"
     - "--xla_tpu_use_single_sparse_core_for_reduce_scatter_offload=false"
     - "--xla_tpu_enable_sparse_core_reduce_scatter_padding=true"
+    # Hierarchical SparseCore reduce-scatter: fuses the on-chip reduction into
+    # the first phase, raising bandwidth when a replica group holds both
+    # TensorCores of a chip.
+    - "--xla_tpu_enable_sparse_core_hierarchical_reduce_scatter=true"
+    - "--xla_tpu_enable_reduce_scatter_span_buffer_utilization_optimization=true"
 
 all_gather:
   flags:
