@@ -70,6 +70,19 @@ Throughput and bandwidth metrics follow
 | **`all_reduce` / `all_gather` / `all_to_all`** | ICI Collective Bus Bandwidth (`GB/s`) | `*_bandwidth_per_chip_gb_s` (+ ICI roofline `%` for `all_to_all`) |
 | **`dcn_all_reduce` / `dcn_all_gather` / `dcn_all_to_all`** | Multi-Slice DCN Bus Bandwidth (`Gbit/s`) | `*_bandwidth_per_host_gbps` (`dcn_all_reduce` and `dcn_all_gather` set `xprof_timing: true`; `dcn_all_to_all` keeps `xprof_timing: false`) |
 
+<a id="reading-roofline-columns"></a>
+### 1.3 Reading Roofline Columns
+
+Benchmarks with a roofline model report how close a run gets to its
+theoretical bound in the same columns:
+
+| Column | Meaning |
+| :--- | :--- |
+| `<timing_domain>_roofline_efficiency_pct` | Achieved throughput as a percentage of the benchmark's modeled bound (`achieved / bound × 100`). Never clamped: values above `100%` point to an inaccurate peak, byte, or FLOP model, or too-short timing. |
+| `peak_<resource>_bandwidth_per_<scope>_gb_s`, `peak_tflops_per_device` | Theoretical peak the efficiency is compared against, e.g. `peak_hbm_bandwidth_per_device_gb_s` (`hbm`, memory-bound compute ops), `peak_ici_bandwidth_per_chip_gb_s` (`all_to_all`), `peak_link_bandwidth_per_<scope>_gb_s` (`host_to_device`, `device_to_host`). |
+| `roofline_tflops_per_device` | Compute-roofline benchmarks (`gemm` family, attention, components): `min(peak_tflops_per_device, intensity × peak_hbm_bandwidth_per_device_gb_s / 1000)`. |
+| `roofline_bound_by` | Which resource sets the bound: `compute` or `hbm` on compute-roofline benchmarks (`compute` when `intensity` is at or above the ridge point `peak_tflops_per_device × 1000 / peak_hbm_bandwidth_per_device_gb_s`), `pcie` on `host_to_device` / `device_to_host`. Not emitted where the peak column already names the resource. |
+
 ---
 
 <a id="2-per-benchmark-parameter--metric-specifications"></a>
@@ -101,7 +114,7 @@ Throughput and bandwidth metrics follow
 | `m` | `int` | `1024` | Matrix dimension `M` (rows of `op(A)` and output matrix `C_out`). |
 | `k` | `int` | `1024` | Contracting dimension `K` (columns of `op(A)` and rows of `op(B)`). |
 | `n` | `int` | `1024` | Matrix dimension `N` (columns of `op(B)` and output matrix `C_out`). |
-| `in_dtype` | `str` | `"bfloat16"` | Input operand dtype (e.g., `bfloat16`, `float8_e4m3fn`, `float32`, `int8`; `in_dtype`, `rhs_dtype`, and `out_dtype` must be `<= 32`-bit integer or floating-point dtypes). Selects `peak_tflops_per_device` and `roofline_tflops_limit_per_device` (dtypes absent from the spec fall back to `bfloat16`; dtypes marked `None` omit all compute roofline metrics). |
+| `in_dtype` | `str` | `"bfloat16"` | Input operand dtype (e.g., `bfloat16`, `float8_e4m3fn`, `float32`, `int8`; `in_dtype`, `rhs_dtype`, and `out_dtype` must be `<= 32`-bit integer or floating-point dtypes). Selects `peak_tflops_per_device` and `roofline_tflops_per_device` (dtypes absent from the spec fall back to `bfloat16`; dtypes marked `None` omit all compute roofline metrics). |
 | `rhs_dtype` | `str` | `""` | Data type of `B` (weights); empty = `in_dtype`. E.g. `in_dtype: float8_e4m3fn` with `rhs_dtype: int4` or `float4_e2m1fn` for an FP8 x INT4 / FP4 GEMM; the compute roofline uses the wider operand's peak. |
 | `out_dtype` | `str` | `"bfloat16"` | Output accumulation, accumulator `C`, and result tensor data type (e.g., `bfloat16`, `float32`). With `use_scaling_factors=True`, the matmul instead accumulates in `int32` for integer x integer GEMMs and in `float32` otherwise, and casts to `out_dtype` after rescaling. |
 | `transpose_a` | `bool` | `False` | Transpose operand matrix `A` prior to multiplication (`shape = (k, m)` when `True`, `(m, k)` when `False`). |
@@ -131,20 +144,24 @@ Throughput and bandwidth metrics follow
     `{wall_clock|xprof}_tflops_per_{chip,device}` (`TFLOPS`),
     `{wall_clock|xprof}_compute_utilization_pct`
     (`tflops_per_device / peak_tflops_per_device × 100`), and
-    `{wall_clock|xprof}_compute_roofline_efficiency_pct` (`%` of
-    `roofline_tflops_limit_per_device`, equal to
-    `max(compute_utilization_pct, hbm_utilization_pct)`). Values above `100%`
+    `{wall_clock|xprof}_roofline_efficiency_pct` (`%` of
+    `roofline_tflops_per_device`, equal to
+    `max(compute_utilization_pct, hbm_utilization_pct)`), with
+    `roofline_bound_by` (`compute` / `hbm`, see
+    [§1.3](#reading-roofline-columns)) naming the ceiling. Values above `100%`
     are never clamped (compute `> 100%` flags an inaccurate peak or FLOP model;
     HBM `> 100%` on a single-pass GEMM flags too-short timing). Both
     utilizations are scope-invariant across device and chip. All
     `RooflineMode.COMPUTE` benchmarks write `peak_tflops_per_device`,
-    `*_compute_utilization_pct`, `*_hbm_bandwidth_per_device_gb_s`, and
+    `roofline_bound_by`, `*_compute_utilization_pct`,
+    `*_hbm_bandwidth_per_device_gb_s`, and
     `*_hbm_utilization_pct` to `summary.csv` and `detailed.json` (not printed
     in the console table).
 - **Modeled HBM Bandwidth & Effective Utilization**:
     `{wall_clock|xprof}_hbm_bandwidth_per_device_gb_s` = modeled bytes /
     latency (`GB/s`), and `{wall_clock|xprof}_hbm_utilization_pct`
-    (`hbm_bandwidth_per_device_gb_s / peak_hbm_bw_per_device_gb_s × 100`).
+    (`hbm_bandwidth_per_device_gb_s / peak_hbm_bandwidth_per_device_gb_s ×
+    100`).
     Modeled bytes are `A + B + OUT` (`+ C` when `beta != 0`, `+ SF_0 + SF_1` in
     `float32` when `use_scaling_factors=True`), each read or written once, for
     `gemm` and `gemm_throttling`; `chain_length ×` per-step bytes (`X + B` read,
@@ -161,10 +178,10 @@ Throughput and bandwidth metrics follow
 - **Benchmark Attributes**: `total_flops`, `intensity` (`FLOPs / Byte`),
     `peak_tflops_per_device` (`TFLOPS`, resolved for the wider of `in_dtype`
     and `rhs_dtype`, including the `bfloat16` fallback),
-    `roofline_tflops_limit_per_device = min(peak_tflops_per_device, intensity ×
-    peak_hbm_bw_per_device_gb_s / 1000)` (`TFLOPS`, comparing memory-bound
-    shapes against the HBM slope rather than MXU peak), and
-    `peak_hbm_bw_per_device_gb_s` (`GB/s`).
+    `roofline_tflops_per_device = min(peak_tflops_per_device, intensity ×
+    peak_hbm_bandwidth_per_device_gb_s / 1000)` (`TFLOPS`, comparing
+    memory-bound shapes against the HBM slope rather than MXU peak), and
+    `peak_hbm_bandwidth_per_device_gb_s` (`GB/s`).
 
 <details class="experimental" markdown="1">
 <summary><strong>2.1.1 GEMM Throttling (<code>gemm_throttling</code>)</strong> <code>[EXPERIMENTAL]</code></summary>
@@ -360,7 +377,7 @@ multiplication replicated on each device:
 | `k` | `int` | `1024` | Contracting dimension `K` (`>= 1`; columns of `A` and rows of `B`). |
 | `n` | `int` | `1024` | Matrix dimension `N` (`>= 1`; columns of `B` and output matrix `C`). |
 | `in_dtype` | `str` | `"bfloat16"` | Unquantized input operand dtype (`"bfloat16"` or `"float32"`). |
-| `quant_dtype` | `str` | `"float8_e4m3fn"` | Quantized LHS (and default RHS) operand dtype (`"float8_e4m3fn"`, `"float8_e5m2"`, or `"int8"`). Selects `peak_tflops` in `roofline_tflops_limit_per_device`. |
+| `quant_dtype` | `str` | `"float8_e4m3fn"` | Quantized LHS (and default RHS) operand dtype (`"float8_e4m3fn"`, `"float8_e5m2"`, or `"int8"`). Selects `peak_tflops` in `roofline_tflops_per_device`. |
 | `rhs_quant_dtype` | `str` | `` `quant_dtype` `` | Quantized RHS (`B`) operand dtype. Defaults to `quant_dtype`; also supports `"int4"` when `quant_dtype` is `float8_e4m3fn` or `float8_e5m2` (`W4A8`). |
 | `out_dtype` | `str` | `"bfloat16"` | Output tensor dtype (`"bfloat16"` or `"float32"`). |
 | `prequantize_rhs` | `bool` | `False` | When `True` (weight-offline), pre-quantizes `B` to `rhs_quant_dtype` once before the timed loop and quantizes only `A` on the fly; when `False`, quantizes both `A` and `B` inside the timed step. |
@@ -373,9 +390,10 @@ multiplication replicated on each device:
 | `seed` | `int` | `0` | PRNG seed (`>= 0`) for initializing input tensors in HBM. |
 
 **Reported Metrics:** Same compute metric set as [`gemm`](#21-matrix-multiplication-gemm)
-(`*_compute_roofline_efficiency_pct` compares against
-`roofline_tflops_limit_per_device = min(peak_tflops, intensity × peak_hbm_bw /
-1000)` with `peak_tflops` keyed by `quant_dtype`), plus `quant_dtype`,
+(`*_roofline_efficiency_pct` compares against
+`roofline_tflops_per_device = min(peak_tflops, intensity ×
+peak_hbm_bandwidth / 1000)` with `peak_tflops` keyed by `quant_dtype`), plus
+`quant_dtype`,
 `rhs_quant_dtype`, `subchannel_size` (and `selected_block_m`,
 `selected_block_k`, `selected_block_n`, `selected_cache_lhs` in workload
 metadata when `subchannel_size > 0`), `prequantize_rhs`, `scaling`, and
@@ -458,12 +476,12 @@ the GEMM throttles less than back to back). Only GEMM FLOPs are counted.
         [§1.2](#per-device-vs-per-chip-scaling). For multi-device scopes
         (`chip` or `host` with `> 1` device), `xprof_*` latency defaults to
         `local_slowest_device`.
-    - `{wall_clock|xprof}_memory_roofline_efficiency_pct` — Achieved HBM
+    - `{wall_clock|xprof}_roofline_efficiency_pct` — Achieved HBM
         bandwidth as a percentage of hardware peak (`%`).
 - **Benchmark Attributes**: `scope`, `local_index`, `num_devices` (`1`,
     `devices_per_chip`, or host device count), `data_size_mib` (per-device HBM
     bytes moved per iteration, see above), `intensity` (`FLOPs / Byte`), and
-    `peak_hbm_bw_per_device_gb_s` (`GB/s`).
+    `peak_hbm_bandwidth_per_device_gb_s` (`GB/s`).
 
 ---
 
@@ -654,7 +672,7 @@ and $$C$$ sending rings per chip ($$2$$ for `parallel` dual-device, else $$1$$;
     - `{wall_clock|xprof}_bandwidth_per_chip_gb_s` — Effective external ICI bus
         bandwidth per physical TPU chip (`GB/s`).
     - `peak_ici_bandwidth_per_chip_gb_s` and
-        `{wall_clock|xprof}_ici_roofline_efficiency_pct` (`all_to_all` only).
+        `{wall_clock|xprof}_roofline_efficiency_pct` (`all_to_all` only).
 - **Benchmark Attributes**:
     - `shard_size_mib` (`S / 2^20`) and `transfer_size_per_chip_mib` (`MiB`).
     - `replica_group_rank` — Devices per replica group (`R`): product of the
@@ -764,8 +782,8 @@ $$R$$.
 
 **Shared Memory-Bound Metric Set (Cards 3.1–3.3):** Every memory-bound op in
 3.1–3.3 reports `{wall_clock|xprof}_bandwidth_per_{device,chip}_gb_s`,
-`{wall_clock|xprof}_memory_roofline_efficiency_pct`, `total_bytes_mib`,
-`intensity`, and `peak_hbm_bw_per_device_gb_s` (plus [§1.2](#per-device-vs-per-chip-scaling)
+`{wall_clock|xprof}_roofline_efficiency_pct`, `total_bytes_mib`,
+`intensity`, and `peak_hbm_bandwidth_per_device_gb_s` (plus [§1.2](#per-device-vs-per-chip-scaling)
 latency stats).
 
 <details class="experimental" markdown="1">
@@ -897,9 +915,9 @@ active query-head shard degree.
 - **Reported Metrics (`attention_flashed`)**: Same compute metric set as
     [`gemm`](#21-matrix-multiplication-gemm)
     (`{wall_clock|xprof}_tflops_per_{device,chip}`,
-    `{wall_clock|xprof}_compute_roofline_efficiency_pct` against
-    `roofline_tflops_limit_per_device`, `total_flops`, `intensity`, and
-    `peak_hbm_bw_per_device_gb_s`).
+    `{wall_clock|xprof}_roofline_efficiency_pct` against
+    `roofline_tflops_per_device`, `total_flops`, `intensity`, and
+    `peak_hbm_bandwidth_per_device_gb_s`).
 - **Example Config (`tpums benchmark run-config`)**:
 
     ```yaml
@@ -935,8 +953,8 @@ device count.
 | `dtype` | `str` | `"bfloat16"` | Layer floating-point dtype (e.g., `bfloat16`, `float32`). |
 
 - **Reported Metrics (`transformer_layer_moe`)**: Same compute metric set as
-    [`gemm`](#21-matrix-multiplication-gemm) (with `*_compute_roofline_efficiency_pct`
-    compared against `roofline_tflops_limit_per_device`).
+    [`gemm`](#21-matrix-multiplication-gemm) (with `*_roofline_efficiency_pct`
+    compared against `roofline_tflops_per_device`).
 - **Example Config (`tpums benchmark run-config`)**:
 
     ```yaml

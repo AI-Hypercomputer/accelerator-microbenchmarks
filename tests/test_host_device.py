@@ -1165,10 +1165,10 @@ class HostDeviceCommonTest(_HostDeviceTestBase):
           metrics["wall_clock_bandwidth_per_chip_gb_s"], (active_bw / n) * 2.0
       )
     for key in (
-        "roofline_tflops_limit",
-        "compute_roofline_efficiency_pct",
-        "peak_hbm_bw_gb_s",
-        "memory_roofline_efficiency_pct",
+        "roofline_tflops_per_device",
+        "peak_tflops_per_device",
+        "peak_hbm_bandwidth_per_device_gb_s",
+        "wall_clock_compute_utilization_pct",
     ):
       self.assertNotIn(key, metrics)
     self.assertIn(f"peak_link_bandwidth_per_{scope}_gb_s", metrics)

@@ -22,20 +22,22 @@ def apply_roofline_analysis(
     identical at the per-device and per-chip levels:
       `(actual_per_device / limit_per_device) == (actual_per_chip /
       limit_per_chip)`
-    Therefore, `<domain>_compute_roofline_efficiency_pct`,
-    `<domain>_compute_utilization_pct`, `<domain>_hbm_utilization_pct` and
-    `<domain>_memory_roofline_efficiency_pct` apply invariantly to both scopes.
-    `<domain>_ici_roofline_efficiency_pct` is defined per chip only, since ICI
-    collectives report exclusively `*_bandwidth_per_chip_gb_s`.
-    `<domain>_roofline_efficiency_pct` (HOST_DEVICE_LINK) is computed at the
-    measured `config.scope` only, never from derived smaller-scope shares.
+    Therefore, COMPUTE and MEMORY_HBM `<domain>_roofline_efficiency_pct`,
+    `<domain>_compute_utilization_pct` and `<domain>_hbm_utilization_pct`
+    apply invariantly to both scopes. NETWORK_ICI efficiency is defined per
+    chip only, since ICI collectives report exclusively
+    `*_bandwidth_per_chip_gb_s`. HOST_DEVICE_LINK efficiency is computed at
+    the measured `config.scope` only, never from derived smaller-scope shares.
 
   Note on COMPUTE mode utilizations:
-    `<domain>_compute_roofline_efficiency_pct` is the larger of the compute
-    utilization and the HBM utilization, which are also reported separately.
-    The HBM bandwidth is derived as `tflops * 1000 / intensity`, i.e. the
-    benchmark's modeled bytes over latency. Values above 100% are never
-    clamped.
+    `roofline_tflops_per_device` is `min(peak_tflops, intensity *
+    peak_hbm_bandwidth / 1000)`, and `roofline_bound_by` names the ceiling
+    that sets it (`ComputeBound.COMPUTE` on a tie).
+    `<domain>_roofline_efficiency_pct` is achieved TFLOPS over that roofline,
+    which equals the larger of the compute utilization and the HBM
+    utilization, also reported separately. The HBM bandwidth is derived as
+    `tflops * 1000 / intensity`, i.e. the benchmark's modeled bytes over
+    latency. Values above 100% are never clamped.
 
   Args:
     benchmark_instance: The benchmark instance being analyzed.
@@ -59,11 +61,11 @@ def apply_roofline_analysis(
   if mode == constants.RooflineMode.MEMORY_HBM:
     if hw_spec and hw_spec.hbm:
       bw = hw_spec.peak_hbm_bandwidth_per_device
-      metrics["peak_hbm_bw_per_device_gb_s"] = bw
+      metrics["peak_hbm_bandwidth_per_device_gb_s"] = bw
       for prefix in constants.TimingDomain:
         actual_bw = metrics.get(f"{prefix}_bandwidth_per_device_gb_s")
         if actual_bw is not None and actual_bw >= 0 and bw > 0:
-          metrics[f"{prefix}_memory_roofline_efficiency_pct"] = (
+          metrics[f"{prefix}_roofline_efficiency_pct"] = (
               actual_bw / bw
           ) * 100.0
     return metrics
@@ -101,10 +103,16 @@ def apply_roofline_analysis(
 
       intensity = benchmark_instance.get_arithmetic_intensity()
       bw = hw_spec.peak_hbm_bandwidth_per_device
-      roofline_tflops = min(peak_tflops, (intensity * bw) / 1000.0)
-      metrics["roofline_tflops_limit_per_device"] = roofline_tflops
+      hbm_ceiling_tflops = (intensity * bw) / 1000.0
+      roofline_tflops = min(peak_tflops, hbm_ceiling_tflops)
+      metrics["roofline_tflops_per_device"] = roofline_tflops
+      metrics["roofline_bound_by"] = str(
+          constants.ComputeBound.COMPUTE
+          if peak_tflops <= hbm_ceiling_tflops
+          else constants.ComputeBound.HBM
+      )
       metrics["peak_tflops_per_device"] = peak_tflops
-      metrics["peak_hbm_bw_per_device_gb_s"] = bw
+      metrics["peak_hbm_bandwidth_per_device_gb_s"] = bw
       for prefix in constants.TimingDomain:
         actual_tflops = metrics.get(f"{prefix}_tflops_per_device")
         if actual_tflops is not None and actual_tflops >= 0:
@@ -121,7 +129,7 @@ def apply_roofline_analysis(
               hbm_util = (hbm_bw / bw) * 100.0
               metrics[f"{prefix}_hbm_utilization_pct"] = hbm_util
           if compute_util is not None and hbm_util is not None:
-            metrics[f"{prefix}_compute_roofline_efficiency_pct"] = max(
+            metrics[f"{prefix}_roofline_efficiency_pct"] = max(
                 compute_util, hbm_util
             )
     return metrics
@@ -134,7 +142,7 @@ def apply_roofline_analysis(
     for prefix in constants.TimingDomain:
       actual_bw = metrics.get(f"{prefix}_bandwidth_per_chip_gb_s")
       if actual_bw is not None and actual_bw >= 0:
-        metrics[f"{prefix}_ici_roofline_efficiency_pct"] = (
+        metrics[f"{prefix}_roofline_efficiency_pct"] = (
             actual_bw / peak_bw
         ) * 100.0
     return metrics

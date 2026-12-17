@@ -71,14 +71,16 @@ class RooflineMode(str, enum.Enum):
     NONE: No roofline analysis performed; metrics are returned in original form.
     COMPUTE: Compute-bound roofline analysis modeling arithmetic intensity and
       theoretical peak compute (TFLOPS) ceiling. Emits
-      `roofline_tflops_limit_per_device`, `peak_tflops_per_device`,
-      `peak_hbm_bw_per_device_gb_s`, `<domain>_compute_roofline_efficiency_pct`,
+      `roofline_tflops_per_device`, `roofline_bound_by` (`ComputeBound`),
+      `peak_tflops_per_device`, `peak_hbm_bandwidth_per_device_gb_s`,
+      `<domain>_roofline_efficiency_pct`,
       `<domain>_compute_utilization_pct`,
       `<domain>_hbm_bandwidth_per_device_gb_s` and
       `<domain>_hbm_utilization_pct`.
     MEMORY_HBM: Memory-bound roofline analysis evaluating HBM bandwidth against
-      theoretical peak hardware bandwidth. Emits `peak_hbm_bw_per_device_gb_s`
-      and `<domain>_memory_roofline_efficiency_pct`. Note that smaller transfer
+      theoretical peak hardware bandwidth. Emits
+      `peak_hbm_bandwidth_per_device_gb_s` and
+      `<domain>_roofline_efficiency_pct`. Note that smaller transfer
       sizes will report lower efficiency by construction due to fixed launch
       latency and bandwidth ramp; this is expected behavior rather than a
       performance regression.
@@ -86,7 +88,7 @@ class RooflineMode(str, enum.Enum):
       bus bandwidth per chip against a collective-specific theoretical ICI peak
       supplied by the benchmark (currently only `all_to_all`, whose peak is
       bounded by bisection bandwidth). Emits `peak_ici_bandwidth_per_chip_gb_s`
-      and `<domain>_ici_roofline_efficiency_pct`.
+      and `<domain>_roofline_efficiency_pct`.
     HOST_DEVICE_LINK: Host<->device transfer roofline: the measured bandwidth
       at the active measurement scope is compared against the host link peak
       of the chips involved, as supplied by the benchmark. Emits
@@ -108,6 +110,18 @@ class TransferLink(enum.StrEnum):
   """
 
   PCIE = "pcie"
+
+
+class ComputeBound(enum.StrEnum):
+  """Ceiling that sets the COMPUTE-mode roofline of a benchmark row.
+
+  The values are the strings emitted in the `roofline_bound_by` metric.
+  `COMPUTE` when `peak_tflops <= intensity * peak_hbm_bandwidth / 1000`
+  (ties included), otherwise `HBM`.
+  """
+
+  COMPUTE = "compute"
+  HBM = "hbm"
 
 
 class TimingDomain(enum.StrEnum):

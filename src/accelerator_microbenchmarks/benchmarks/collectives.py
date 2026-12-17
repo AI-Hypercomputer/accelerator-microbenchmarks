@@ -954,7 +954,7 @@ def all_to_all_peak_bandwidth_per_chip_gb_s(
     devices_per_chip_in_replica_group: int,
     replica_group_chip_coords: Sequence[Sequence[int]],
     topology_dims: Sequence[int],
-    link_bw_per_direction_gb_s: float,
+    link_bandwidth_per_direction_gb_s: float,
     wraparound_rule: system.WraparoundRule,
 ) -> float:
   """Returns the theoretical peak all-to-all bus bandwidth per chip (GB/s).
@@ -990,7 +990,8 @@ def all_to_all_peak_bandwidth_per_chip_gb_s(
     replica_group_chip_coords: Chip coordinates of the replica group's devices
       (devices on the same chip share coordinates).
     topology_dims: Chip-level extent of the full ICI topology on each axis.
-    link_bw_per_direction_gb_s: B, theoretical per-link ICI BW per direction.
+    link_bandwidth_per_direction_gb_s: B, theoretical per-link ICI bandwidth per
+      direction.
     wraparound_rule: Which topology axes have wrap-around links.
 
   Returns:
@@ -1031,7 +1032,7 @@ def all_to_all_peak_bandwidth_per_chip_gb_s(
   rank = replica_group_rank  # R
   k = devices_per_chip_in_replica_group  # k
   participating_ranks = rank - k  # P: peers reached over ICI (not die-to-die)
-  link_bw = link_bw_per_direction_gb_s  # B
+  link_bw = link_bandwidth_per_direction_gb_s  # B
 
   # --- M: unidirectional links crossing the minimum bisection ------------
   # Which topology axes have physical wrap-around links (hardware rule).
@@ -1139,8 +1140,8 @@ class AllToAllBenchmark(
   REPORT_SCHEMA: Sequence[tuple[str, Callable[[Any], str]]] = (
       *IciCollectiveBenchmark.REPORT_SCHEMA,
       ("peak_ici_bandwidth_per_chip_gb_s", report.format_2f),
-      ("wall_clock_ici_roofline_efficiency_pct", report.format_2f),
-      ("xprof_ici_roofline_efficiency_pct", report.format_2f),
+      ("wall_clock_roofline_efficiency_pct", report.format_2f),
+      ("xprof_roofline_efficiency_pct", report.format_2f),
   )
 
   def _get_topology_devices(self) -> Sequence[jax.Device]:
@@ -1150,7 +1151,7 @@ class AllToAllBenchmark(
   def get_peak_ici_bandwidth_per_chip(self) -> Optional[float]:
     """Returns the all-to-all ICI peak, or None (with a warning) if N/A.
 
-    The peak is not modeled (and `*_ici_roofline_efficiency_pct` is omitted)
+    The peak is not modeled (and `*_roofline_efficiency_pct` is omitted)
     for:
       - Missing ICI spec.
       - Non-TPU devices without chip coordinates.
@@ -1186,13 +1187,13 @@ class AllToAllBenchmark(
           topology_dims=platform.bounding_box_dims(
               [d.coords for d in topology_devices]
           ),
-          link_bw_per_direction_gb_s=ici.link_bw_per_direction_gb_s,
+          link_bandwidth_per_direction_gb_s=(
+              ici.link_bandwidth_per_direction_gb_s
+          ),
           wraparound_rule=ici.wraparound_rule,
       )
     except ValueError as e:
-      logging.warning(
-          "Skipping all_to_all *_ici_roofline_efficiency_pct: %s.", e
-      )
+      logging.warning("Skipping all_to_all *_roofline_efficiency_pct: %s.", e)
       return None
 
   def _get_sending_devices_per_chip(self, group_type: ReplicaGroupType) -> int:

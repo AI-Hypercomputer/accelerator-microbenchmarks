@@ -1032,19 +1032,19 @@ class HBMBandwidthBenchmarkTest(parameterized.TestCase):
           result.metrics["wall_clock_bandwidth_per_chip_gb_s"],
           (active_bw / _NUM_CPU_DEVICES) * 2.0,
       )
-    self.assertEqual(result.metrics["peak_hbm_bw_per_device_gb_s"], 3690.0)
+    self.assertEqual(
+        result.metrics["peak_hbm_bandwidth_per_device_gb_s"], 3690.0
+    )
     expected_eff_pct = (active_bw / (expected_num_devices * 3690.0)) * 100.0
     self.assertAlmostEqual(
-        result.metrics["wall_clock_memory_roofline_efficiency_pct"],
+        result.metrics["wall_clock_roofline_efficiency_pct"],
         expected_eff_pct,
     )
     self.assertLessEqual(
-        result.metrics["wall_clock_memory_roofline_efficiency_pct"], 100.0
+        result.metrics["wall_clock_roofline_efficiency_pct"], 100.0
     )
-    self.assertNotIn("roofline_tflops_limit_per_device", result.metrics)
-    self.assertNotIn(
-        "wall_clock_compute_roofline_efficiency_pct", result.metrics
-    )
+    self.assertNotIn("roofline_tflops_per_device", result.metrics)
+    self.assertNotIn("roofline_bound_by", result.metrics)
 
   @parameterized.parameters("device", "chip", "host")
   def test_schema_coverage(self, scope):

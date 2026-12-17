@@ -140,12 +140,11 @@ DEFAULT_IGNORED_KEYS: frozenset[str] = frozenset({
     *constants.SOAKING_METRIC_KEYS,
     *constants.THERMAL_METRIC_KEYS,
     "intensity",
-    "peak_hbm_bw_per_device_gb_s",
-    "roofline_tflops_limit_per_device",
-    "wall_clock_compute_roofline_efficiency_pct",
-    "xprof_compute_roofline_efficiency_pct",
-    "wall_clock_memory_roofline_efficiency_pct",
-    "xprof_memory_roofline_efficiency_pct",
+    "peak_hbm_bandwidth_per_device_gb_s",
+    "roofline_tflops_per_device",
+    "roofline_bound_by",
+    "wall_clock_roofline_efficiency_pct",
+    "xprof_roofline_efficiency_pct",
     # Base metadata and flat columns
     "benchmark",
     "test_name",
@@ -178,8 +177,8 @@ DEFAULT_EXTRA_AVAILABLE_KEYS: frozenset[str] = frozenset({
     # Added by apply_roofline_analysis (RooflineMode.NETWORK_ICI) after
     # calculate_metrics.
     "peak_ici_bandwidth_per_chip_gb_s",
-    "wall_clock_ici_roofline_efficiency_pct",
-    "xprof_ici_roofline_efficiency_pct",
+    "wall_clock_roofline_efficiency_pct",
+    "xprof_roofline_efficiency_pct",
 })
 
 

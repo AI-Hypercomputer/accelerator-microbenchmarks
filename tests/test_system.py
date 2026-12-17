@@ -189,7 +189,7 @@ class SystemTest(absltest.TestCase):
     self.assertEqual(hw_spec.tflops.peak_tflops_per_device["int8"], 1153.5)
 
     # Test ICI stats
-    self.assertEqual(hw_spec.ici.link_bw_per_direction_gb_s, 100.0)
+    self.assertEqual(hw_spec.ici.link_bandwidth_per_direction_gb_s, 100.0)
     self.assertEqual(
         hw_spec.ici.wraparound_rule, system.WraparoundRule.ALL_DIMS_GE_4
     )
@@ -198,7 +198,7 @@ class SystemTest(absltest.TestCase):
     self.assertEqual(hw_spec.pcie.bandwidth_per_direction_gb_s, 64.0)
 
     # Test HBM stats
-    self.assertEqual(hw_spec.hbm.peak_bw_gb_s, 7380.0)
+    self.assertEqual(hw_spec.hbm.peak_bandwidth_gb_s, 7380.0)
     self.assertEqual(hw_spec.peak_hbm_bandwidth_per_device, 3690.0)
 
   def test_hardware_spec_v6e_presets(self):
@@ -223,7 +223,7 @@ class SystemTest(absltest.TestCase):
     self.assertEqual(hw_spec.tflops.peak_tflops_per_device["int4"], 3672.0)
 
     # Test ICI stats
-    self.assertEqual(hw_spec.ici.link_bw_per_direction_gb_s, 100.0)
+    self.assertEqual(hw_spec.ici.link_bandwidth_per_direction_gb_s, 100.0)
     self.assertEqual(
         hw_spec.ici.wraparound_rule, system.WraparoundRule.PER_DIM_GE_16
     )
@@ -232,7 +232,7 @@ class SystemTest(absltest.TestCase):
     self.assertEqual(hw_spec.pcie.bandwidth_per_direction_gb_s, 32.0)
 
     # Test HBM stats
-    self.assertEqual(hw_spec.hbm.peak_bw_gb_s, 1638.4)
+    self.assertEqual(hw_spec.hbm.peak_bandwidth_gb_s, 1638.4)
     self.assertEqual(hw_spec.peak_hbm_bandwidth_per_device, 1638.4)
 
   def test_hardware_spec_hbm_none(self):
@@ -247,7 +247,7 @@ class SystemTest(absltest.TestCase):
     hw_spec_zero_dev = system.HardwareSpec(
         name=system.TpuVersion.TPU7X,
         devices_per_chip=0,
-        hbm=system.HbmSpec(peak_bw_gb_s=100.0),
+        hbm=system.HbmSpec(peak_bandwidth_gb_s=100.0),
     )
     self.assertEqual(hw_spec_zero_dev.peak_hbm_bandwidth_per_device, 0.0)
 

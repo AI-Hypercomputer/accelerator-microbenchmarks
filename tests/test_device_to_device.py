@@ -333,10 +333,10 @@ class DeviceToDeviceBenchmarkTest(parameterized.TestCase):
     self.assertNotIn("src_device_id", result.metrics)
     self.assertNotIn("dst_device_id", result.metrics)
     self.assertNotIn("direction", result.metrics)
-    self.assertNotIn("roofline_tflops_limit", result.metrics)
-    self.assertNotIn("compute_roofline_efficiency_pct", result.metrics)
-    self.assertNotIn("peak_hbm_bw_gb_s", result.metrics)
-    self.assertNotIn("memory_roofline_efficiency_pct", result.metrics)
+    self.assertNotIn("roofline_tflops_per_device", result.metrics)
+    self.assertNotIn("peak_hbm_bandwidth_per_device_gb_s", result.metrics)
+    self.assertNotIn("wall_clock_roofline_efficiency_pct", result.metrics)
+    self.assertNotIn("roofline_bound_by", result.metrics)
 
   def test_get_arithmetic_intensity(self):
     """Verify DeviceToDeviceBenchmark does not implement get_arithmetic_intensity."""

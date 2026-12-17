@@ -22,11 +22,11 @@ TPU7X_HARDWARE_SPEC = schema.HardwareSpec(
         }
     ),
     ici=schema.IciSpec(
-        link_bw_per_direction_gb_s=100.0,
+        link_bandwidth_per_direction_gb_s=100.0,
         wraparound_rule=schema.WraparoundRule.ALL_DIMS_GE_4,
     ),
     # Host interface: PCIe Gen5 x16 per chip, shared by both chiplets; raw
     # 32 GT/s x 16 lanes / 8.
     pcie=schema.PcieSpec(bandwidth_per_direction_gb_s=64.0),
-    hbm=schema.HbmSpec(peak_bw_gb_s=7380.0),
+    hbm=schema.HbmSpec(peak_bandwidth_gb_s=7380.0),
 )

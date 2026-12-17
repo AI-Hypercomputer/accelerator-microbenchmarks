@@ -660,18 +660,15 @@ class BaseBenchmarkTest(absltest.TestCase):
 
     # Validate Roofline values are NOT computed by default for NONE mode
     self.assertNotIn(
-        "roofline_tflops_limit_per_device",
+        "roofline_tflops_per_device",
         result.metrics,
     )
     self.assertNotIn(
-        "wall_clock_compute_roofline_efficiency_pct",
+        "wall_clock_roofline_efficiency_pct",
         result.metrics,
     )
-    self.assertNotIn("peak_hbm_bw_per_device_gb_s", result.metrics)
-    self.assertNotIn(
-        "wall_clock_memory_roofline_efficiency_pct",
-        result.metrics,
-    )
+    self.assertNotIn("peak_hbm_bandwidth_per_device_gb_s", result.metrics)
+    self.assertNotIn("roofline_bound_by", result.metrics)
 
   def test_run_calls_teardown_on_success(self):
     """Verifies run() calls teardown() exactly once after a successful run."""
@@ -731,18 +728,16 @@ class BaseBenchmarkTest(absltest.TestCase):
     result = bm.run()
 
     self.assertIn(
-        "roofline_tflops_limit_per_device",
+        "roofline_tflops_per_device",
         result.metrics,
     )
     self.assertIn(
-        "wall_clock_compute_roofline_efficiency_pct",
+        "wall_clock_roofline_efficiency_pct",
         result.metrics,
     )
-    self.assertIn("peak_hbm_bw_per_device_gb_s", result.metrics)
-    self.assertNotIn(
-        "wall_clock_memory_roofline_efficiency_pct",
-        result.metrics,
-    )
+    self.assertIn("peak_hbm_bandwidth_per_device_gb_s", result.metrics)
+    # Intensity 1.0 FLOP/byte is far below the TPU7x ridge point.
+    self.assertEqual(result.metrics["roofline_bound_by"], "hbm")
 
   @mock.patch("jax.profiler.trace")
   def test_xprof_naming_with_identifier(self, mock_trace):

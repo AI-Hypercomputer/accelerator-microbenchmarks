@@ -866,16 +866,19 @@ class GeneralizedGemmBenchmarkTest(parameterized.TestCase):
     )
     result = bm.run()
     self.assertIn("peak_tflops_per_device", result.metrics)
-    self.assertIn("roofline_tflops_limit_per_device", result.metrics)
-    self.assertIn("peak_hbm_bw_per_device_gb_s", result.metrics)
-    self.assertIn("wall_clock_compute_roofline_efficiency_pct", result.metrics)
+    self.assertIn("roofline_tflops_per_device", result.metrics)
+    self.assertIn("peak_hbm_bandwidth_per_device_gb_s", result.metrics)
+    self.assertIn("wall_clock_roofline_efficiency_pct", result.metrics)
     self.assertIn("wall_clock_compute_utilization_pct", result.metrics)
     self.assertIn("wall_clock_hbm_bandwidth_per_device_gb_s", result.metrics)
     self.assertIn("wall_clock_hbm_utilization_pct", result.metrics)
-    self.assertGreater(result.metrics["roofline_tflops_limit_per_device"], 0.0)
-    self.assertGreater(result.metrics["peak_hbm_bw_per_device_gb_s"], 0.0)
+    self.assertIn(result.metrics["roofline_bound_by"], ("compute", "hbm"))
+    self.assertGreater(result.metrics["roofline_tflops_per_device"], 0.0)
+    self.assertGreater(
+        result.metrics["peak_hbm_bandwidth_per_device_gb_s"], 0.0
+    )
     self.assertGreaterEqual(
-        result.metrics["wall_clock_compute_roofline_efficiency_pct"], 0.0
+        result.metrics["wall_clock_roofline_efficiency_pct"], 0.0
     )
 
   @parameterized.named_parameters(
@@ -921,7 +924,7 @@ class GeneralizedGemmBenchmarkTest(parameterized.TestCase):
           )
       )
       self.assertEqual(
-          metrics[f"{domain}_compute_roofline_efficiency_pct"],
+          metrics[f"{domain}_roofline_efficiency_pct"],
           max(
               metrics[f"{domain}_compute_utilization_pct"],
               metrics[f"{domain}_hbm_utilization_pct"],
@@ -947,6 +950,11 @@ class GeneralizedGemmBenchmarkTest(parameterized.TestCase):
 
     expected_keys = (
         "peak_tflops_per_device",
+        "peak_hbm_bandwidth_per_device_gb_s",
+        "roofline_tflops_per_device",
+        "roofline_bound_by",
+        "wall_clock_roofline_efficiency_pct",
+        "xprof_roofline_efficiency_pct",
         "wall_clock_compute_utilization_pct",
         "wall_clock_hbm_bandwidth_per_device_gb_s",
         "wall_clock_hbm_utilization_pct",

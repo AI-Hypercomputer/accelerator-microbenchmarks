@@ -95,14 +95,14 @@ class IciSpec:
   """Inter-Chip Interconnect specification (theoretical line rate).
 
   Attributes:
-    link_bw_per_direction_gb_s: Theoretical bandwidth of a single ICI link
-      (port) in one direction, in decimal GB/s. Links are full-duplex, so each
-      direction carries this bandwidth independently.
+    link_bandwidth_per_direction_gb_s: Theoretical bandwidth of a single ICI
+      link (port) in one direction, in decimal GB/s. Links are full-duplex, so
+      each direction carries this bandwidth independently.
     wraparound_rule: Which topology axes have wrap-around links; doubles the
       bisection links on wrapped axes.
   """
 
-  link_bw_per_direction_gb_s: float
+  link_bandwidth_per_direction_gb_s: float
   wraparound_rule: WraparoundRule = WraparoundRule.NONE
 
 
@@ -125,12 +125,12 @@ class PcieSpec:
 class HbmSpec:
   """High Bandwidth Memory specifications (per-chip).
 
-  For the classical roofline model, peak_bw_gb_s represents the flat
+  For the classical roofline model, peak_bandwidth_gb_s represents the flat
   asymptotic physical peak bandwidth ceiling (speed of light) from the
   hardware datasheet.
   """
 
-  peak_bw_gb_s: float
+  peak_bandwidth_gb_s: float
 
 
 @dataclasses.dataclass(frozen=True)
@@ -153,4 +153,4 @@ class HardwareSpec:
     """Returns the asymptotic peak HBM bandwidth for a single device (GB/s)."""
     if not self.hbm or self.devices_per_chip <= 0:
       return 0.0
-    return self.hbm.peak_bw_gb_s / self.devices_per_chip
+    return self.hbm.peak_bandwidth_gb_s / self.devices_per_chip

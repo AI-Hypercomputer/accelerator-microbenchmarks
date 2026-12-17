@@ -69,7 +69,7 @@ def _peak(
       devices_per_chip_in_replica_group=k,
       replica_group_chip_coords=_box_coords(group_dims),
       topology_dims=topology_dims,
-      link_bw_per_direction_gb_s=_LINK_BW,
+      link_bandwidth_per_direction_gb_s=_LINK_BW,
       wraparound_rule=rule,
   )
 
@@ -1079,7 +1079,7 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
     )
     self.assertAlmostEqual(metrics["peak_ici_bandwidth_per_chip_gb_s"], 150.0)
     self.assertAlmostEqual(
-        metrics["wall_clock_ici_roofline_efficiency_pct"], 50.0
+        metrics["wall_clock_roofline_efficiency_pct"], 50.0
     )
 
   def test_all_to_all_ici_skipped_without_device_coords(self):
@@ -1095,7 +1095,7 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
         {"wall_clock_bandwidth_per_chip_gb_s": 75.0}
     )
     self.assertNotIn("peak_ici_bandwidth_per_chip_gb_s", metrics)
-    self.assertNotIn("wall_clock_ici_roofline_efficiency_pct", metrics)
+    self.assertNotIn("wall_clock_roofline_efficiency_pct", metrics)
 
   def test_all_to_all_ici_skipped_without_ici_spec(self):
     a2a_bm = self._make_all_to_all_ici_benchmark(
@@ -1328,8 +1328,8 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
             "xprof_bandwidth_per_chip_gb_s": 360.000,
             "xprof_p50_ms": 0.04812,
             "peak_ici_bandwidth_per_chip_gb_s": 400.0,
-            "wall_clock_ici_roofline_efficiency_pct": 87.53075,
-            "xprof_ici_roofline_efficiency_pct": 90.0,
+            "wall_clock_roofline_efficiency_pct": 87.53075,
+            "xprof_roofline_efficiency_pct": 90.0,
         },
         timings=base.BenchmarkTimings(
             wall_clock=base.WallClockTimings(durations_ms=[1.0])
@@ -1347,8 +1347,8 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
         "xprof_p50_ms",
         "xprof_bandwidth_per_chip_gb_s",
         "peak_ici_bandwidth_per_chip_gb_s",
-        "wall_clock_ici_roofline_efficiency_pct",
-        "xprof_ici_roofline_efficiency_pct",
+        "wall_clock_roofline_efficiency_pct",
+        "xprof_roofline_efficiency_pct",
     ]
     schema_a2a_cols = [
         col for col, _ in collectives.AllToAllBenchmark.REPORT_SCHEMA
@@ -2401,12 +2401,10 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
     result_metrics = bm.apply_roofline_analysis(initial_metrics.copy())
     self.assertEqual(result_metrics, initial_metrics)
     self.assertEqual(bm.roofline_mode, constants.RooflineMode.NONE)
-    self.assertNotIn("roofline_tflops_limit", result_metrics)
-    self.assertNotIn("compute_roofline_efficiency_pct", result_metrics)
-    self.assertNotIn("wall_clock_compute_roofline_efficiency_pct", result_metrics)
-    self.assertNotIn("peak_hbm_bw_gb_s", result_metrics)
-    self.assertNotIn("memory_roofline_efficiency_pct", result_metrics)
-    self.assertNotIn("wall_clock_memory_roofline_efficiency_pct", result_metrics)
+    self.assertNotIn("roofline_tflops_per_device", result_metrics)
+    self.assertNotIn("peak_hbm_bandwidth_per_device_gb_s", result_metrics)
+    self.assertNotIn("wall_clock_roofline_efficiency_pct", result_metrics)
+    self.assertNotIn("roofline_bound_by", result_metrics)
 
   def test_zero_latency_and_get_total_bytes(self):
     """Verify zero-latency guard in calculate_throughput_metrics and get_total_bytes."""
@@ -2627,8 +2625,8 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
               "xprof_p50_ms",
               "xprof_bandwidth_per_chip_gb_s",
               "peak_ici_bandwidth_per_chip_gb_s",
-              "wall_clock_ici_roofline_efficiency_pct",
-              "xprof_ici_roofline_efficiency_pct",
+              "wall_clock_roofline_efficiency_pct",
+              "xprof_roofline_efficiency_pct",
           ],
       ),
       (
@@ -2946,7 +2944,7 @@ class AllToAllPeakBandwidthTest(parameterized.TestCase):
         devices_per_chip_in_replica_group=2,
         replica_group_chip_coords=coords + coords,
         topology_dims=(2, 2, 1),
-        link_bw_per_direction_gb_s=_LINK_BW,
+        link_bandwidth_per_direction_gb_s=_LINK_BW,
         wraparound_rule=_ALL_DIMS_GE_4,
     )
     self.assertAlmostEqual(peak, 150.0)
@@ -2958,7 +2956,7 @@ class AllToAllPeakBandwidthTest(parameterized.TestCase):
           devices_per_chip_in_replica_group=2,
           replica_group_chip_coords=[(0, 0, 0), (0, 0, 0)],
           topology_dims=(2, 2, 1),
-          link_bw_per_direction_gb_s=_LINK_BW,
+          link_bandwidth_per_direction_gb_s=_LINK_BW,
           wraparound_rule=_ALL_DIMS_GE_4,
       )
 
@@ -2971,7 +2969,7 @@ class AllToAllPeakBandwidthTest(parameterized.TestCase):
           devices_per_chip_in_replica_group=1,
           replica_group_chip_coords=[(0, 0, 0), (2, 0, 0)],
           topology_dims=(4, 2, 1),
-          link_bw_per_direction_gb_s=_LINK_BW,
+          link_bandwidth_per_direction_gb_s=_LINK_BW,
           wraparound_rule=_ALL_DIMS_GE_4,
       )
 
@@ -2982,7 +2980,7 @@ class AllToAllPeakBandwidthTest(parameterized.TestCase):
           devices_per_chip_in_replica_group=1,
           replica_group_chip_coords=[],
           topology_dims=(2, 2, 1),
-          link_bw_per_direction_gb_s=_LINK_BW,
+          link_bandwidth_per_direction_gb_s=_LINK_BW,
           wraparound_rule=_ALL_DIMS_GE_4,
       )
 
@@ -2996,7 +2994,7 @@ class AllToAllPeakBandwidthTest(parameterized.TestCase):
           devices_per_chip_in_replica_group=2,
           replica_group_chip_coords=[(0, 0, 0)] + _box_coords((2, 2, 1)),
           topology_dims=(2, 2, 1),
-          link_bw_per_direction_gb_s=_LINK_BW,
+          link_bandwidth_per_direction_gb_s=_LINK_BW,
           wraparound_rule=_ALL_DIMS_GE_4,
       )
 

@@ -44,13 +44,13 @@ class RooflineTest(parameterized.TestCase):
             "wall_clock_bandwidth_per_device_gb_s": 80.0,
         },
     )
-    self.assertNotIn("roofline_tflops_limit_per_device", result)
-    self.assertNotIn("wall_clock_compute_roofline_efficiency_pct", result)
-    self.assertNotIn("peak_hbm_bw_per_device_gb_s", result)
-    self.assertNotIn("wall_clock_memory_roofline_efficiency_pct", result)
+    self.assertNotIn("roofline_tflops_per_device", result)
+    self.assertNotIn("roofline_bound_by", result)
+    self.assertNotIn("wall_clock_roofline_efficiency_pct", result)
+    self.assertNotIn("peak_hbm_bandwidth_per_device_gb_s", result)
 
   def test_apply_roofline_analysis_compute_mode(self):
-    """Test that RooflineMode.COMPUTE computes tflops roofline and omits memory efficiency."""
+    """Test that RooflineMode.COMPUTE computes the tflops roofline and its bound."""
     self.mock_benchmark.roofline_mode = constants.RooflineMode.COMPUTE
     metrics = {
         "wall_clock_tflops_per_device": 50.0,
@@ -61,33 +61,34 @@ class RooflineTest(parameterized.TestCase):
     mock_hw.tflops = system.TflopsSpec(
         peak_tflops_per_device={"bfloat16": 100.0}
     )
-    mock_hw.hbm = system.HbmSpec(peak_bw_gb_s=200.0)
+    mock_hw.hbm = system.HbmSpec(peak_bandwidth_gb_s=200.0)
     mock_hw.peak_hbm_bandwidth_per_device = 200.0
     self.mock_benchmark.hardware_spec = mock_hw
 
     result = roofline.apply_roofline_analysis(self.mock_benchmark, metrics)
-    self.assertAlmostEqual(result["roofline_tflops_limit_per_device"], 0.2)
+    self.assertAlmostEqual(result["roofline_tflops_per_device"], 0.2)
     self.assertAlmostEqual(
-        result["wall_clock_compute_roofline_efficiency_pct"], 25000.0
+        result["wall_clock_roofline_efficiency_pct"], 25000.0
     )
     self.assertEqual(result["peak_tflops_per_device"], 100.0)
-    self.assertEqual(result["peak_hbm_bw_per_device_gb_s"], 200.0)
+    self.assertEqual(result["peak_hbm_bandwidth_per_device_gb_s"], 200.0)
     self.assertAlmostEqual(result["wall_clock_compute_utilization_pct"], 50.0)
     self.assertAlmostEqual(
         result["wall_clock_hbm_bandwidth_per_device_gb_s"], 50000.0
     )
     self.assertAlmostEqual(result["wall_clock_hbm_utilization_pct"], 25000.0)
     self.assertAlmostEqual(
-        result["wall_clock_compute_roofline_efficiency_pct"],
+        result["wall_clock_roofline_efficiency_pct"],
         max(
             result["wall_clock_compute_utilization_pct"],
             result["wall_clock_hbm_utilization_pct"],
         ),
     )
-    self.assertNotIn("wall_clock_memory_roofline_efficiency_pct", result)
+    # intensity * bw / 1000 = 0.2 < 100 peak TFLOPS, so HBM sets the roofline.
+    self.assertEqual(result["roofline_bound_by"], constants.ComputeBound.HBM)
 
   def test_apply_roofline_analysis_memory_hbm_mode(self):
-    """Test that RooflineMode.MEMORY_HBM computes HBM bw efficiency and omits compute efficiency."""
+    """Test that RooflineMode.MEMORY_HBM computes HBM efficiency and no compute roofline."""
     self.mock_benchmark.roofline_mode = constants.RooflineMode.MEMORY_HBM
     metrics = {
         "wall_clock_tflops_per_device": 50.0,
@@ -96,7 +97,7 @@ class RooflineTest(parameterized.TestCase):
     mock_hw = mock.MagicMock(spec=system.HardwareSpec)
     mock_hw.name = system.TpuVersion.TPU7X
     mock_hw.tflops = None
-    mock_hw.hbm = system.HbmSpec(peak_bw_gb_s=200.0)
+    mock_hw.hbm = system.HbmSpec(peak_bandwidth_gb_s=200.0)
     mock_hw.peak_hbm_bandwidth_per_device = 200.0
     self.mock_benchmark.hardware_spec = mock_hw
     self.mock_benchmark.get_compute_dtype.side_effect = AssertionError(
@@ -104,12 +105,12 @@ class RooflineTest(parameterized.TestCase):
     )
 
     result = roofline.apply_roofline_analysis(self.mock_benchmark, metrics)
-    self.assertEqual(result["peak_hbm_bw_per_device_gb_s"], 200.0)
+    self.assertEqual(result["peak_hbm_bandwidth_per_device_gb_s"], 200.0)
     self.assertAlmostEqual(
-        result["wall_clock_memory_roofline_efficiency_pct"], 40.0
+        result["wall_clock_roofline_efficiency_pct"], 40.0
     )
-    self.assertNotIn("roofline_tflops_limit_per_device", result)
-    self.assertNotIn("wall_clock_compute_roofline_efficiency_pct", result)
+    self.assertNotIn("roofline_tflops_per_device", result)
+    self.assertNotIn("roofline_bound_by", result)
 
   def test_apply_roofline_analysis_zero_tflops_yields_zero_efficiency(self):
     """Test that zero throughput yields zero efficiency and utilizations."""
@@ -120,13 +121,13 @@ class RooflineTest(parameterized.TestCase):
     mock_hw.tflops = system.TflopsSpec(
         peak_tflops_per_device={"bfloat16": 100.0}
     )
-    mock_hw.hbm = system.HbmSpec(peak_bw_gb_s=200.0)
+    mock_hw.hbm = system.HbmSpec(peak_bandwidth_gb_s=200.0)
     mock_hw.peak_hbm_bandwidth_per_device = 200.0
     self.mock_benchmark.hardware_spec = mock_hw
 
     result = roofline.apply_roofline_analysis(self.mock_benchmark, metrics)
     self.assertEqual(result["peak_tflops_per_device"], 100.0)
-    self.assertEqual(result["wall_clock_compute_roofline_efficiency_pct"], 0.0)
+    self.assertEqual(result["wall_clock_roofline_efficiency_pct"], 0.0)
     self.assertEqual(result["wall_clock_compute_utilization_pct"], 0.0)
     self.assertEqual(result["wall_clock_hbm_bandwidth_per_device_gb_s"], 0.0)
     self.assertEqual(result["wall_clock_hbm_utilization_pct"], 0.0)
@@ -137,15 +138,15 @@ class RooflineTest(parameterized.TestCase):
     self.mock_benchmark.hardware_spec = system.HardwareSpec(
         name=system.TpuVersion.TPU7X,
         devices_per_chip=1,
-        hbm=system.HbmSpec(peak_bw_gb_s=500.0),
+        hbm=system.HbmSpec(peak_bandwidth_gb_s=500.0),
     )
     for size in (1, 1024, 1024 * 1024, 1024 * 1024 * 1024):
       self.mock_benchmark.get_total_bytes.return_value = float(size)
       metrics = {"wall_clock_bandwidth_per_device_gb_s": 250.0}
       result = roofline.apply_roofline_analysis(self.mock_benchmark, metrics)
-      self.assertEqual(result["peak_hbm_bw_per_device_gb_s"], 500.0)
+      self.assertEqual(result["peak_hbm_bandwidth_per_device_gb_s"], 500.0)
       self.assertAlmostEqual(
-          result["wall_clock_memory_roofline_efficiency_pct"], 50.0
+          result["wall_clock_roofline_efficiency_pct"], 50.0
       )
 
   def test_apply_roofline_analysis_chip_tflops_no_roofline_efficiency(self):
@@ -155,19 +156,19 @@ class RooflineTest(parameterized.TestCase):
     self.mock_benchmark.hardware_spec = system.HardwareSpec(
         name=system.TpuVersion.TPU7X,
         tflops=system.TflopsSpec(peak_tflops_per_device={"bfloat16": 100.0}),
-        hbm=system.HbmSpec(peak_bw_gb_s=200.0),
+        hbm=system.HbmSpec(peak_bandwidth_gb_s=200.0),
     )
     result = roofline.apply_roofline_analysis(self.mock_benchmark, metrics)
-    self.assertNotIn("wall_clock_compute_roofline_efficiency_pct", result)
+    self.assertNotIn("wall_clock_roofline_efficiency_pct", result)
 
-  def test_apply_roofline_analysis_memory_roofline_efficiency_pct(self):
+  def test_apply_roofline_analysis_memory_hbm_efficiency_device_level(self):
     """Test roofline analysis calculates bandwidth efficiency strictly at device level."""
     self.mock_benchmark.roofline_mode = constants.RooflineMode.MEMORY_HBM
     self.mock_benchmark.hardware_spec = system.HardwareSpec(
         name=system.TpuVersion.TPU7X,
         devices_per_chip=2,
         tflops=system.TflopsSpec(peak_tflops_per_device={"bfloat16": 100.0}),
-        hbm=system.HbmSpec(peak_bw_gb_s=200.0),
+        hbm=system.HbmSpec(peak_bandwidth_gb_s=200.0),
     )
     # Per-device peak HBM is 200.0 / 2 = 100.0 GB/s.
     # 1. Using wall_clock_bandwidth_per_device_gb_s: 80.0 / 100.0 = 80.0%
@@ -176,16 +177,16 @@ class RooflineTest(parameterized.TestCase):
         self.mock_benchmark, metrics_dev
     )
     self.assertAlmostEqual(
-        res_dev["wall_clock_memory_roofline_efficiency_pct"], 80.0
+        res_dev["wall_clock_roofline_efficiency_pct"], 80.0
     )
 
-    # 2. Chip-only metric from collectives does NOT compute HBM
-    # memory_roofline_efficiency_pct.
+    # 2. Chip-only metric from collectives does NOT compute HBM roofline
+    # efficiency.
     metrics_chip = {"wall_clock_bandwidth_per_chip_gb_s": 100.0}
     res_chip = roofline.apply_roofline_analysis(
         self.mock_benchmark, metrics_chip
     )
-    self.assertNotIn("wall_clock_memory_roofline_efficiency_pct", res_chip)
+    self.assertNotIn("wall_clock_roofline_efficiency_pct", res_chip)
 
   def test_apply_roofline_analysis_zero_peak_bw(self):
     """Test roofline analysis when peak HBM bandwidth is zero."""
@@ -193,12 +194,12 @@ class RooflineTest(parameterized.TestCase):
     self.mock_benchmark.hardware_spec = system.HardwareSpec(
         name=system.TpuVersion.TPU7X,
         devices_per_chip=1,
-        hbm=system.HbmSpec(peak_bw_gb_s=0.0),
+        hbm=system.HbmSpec(peak_bandwidth_gb_s=0.0),
     )
     metrics = {"wall_clock_bandwidth_per_device_gb_s": 50.0}
     result = roofline.apply_roofline_analysis(self.mock_benchmark, metrics)
-    self.assertEqual(result["peak_hbm_bw_per_device_gb_s"], 0.0)
-    self.assertNotIn("wall_clock_memory_roofline_efficiency_pct", result)
+    self.assertEqual(result["peak_hbm_bandwidth_per_device_gb_s"], 0.0)
+    self.assertNotIn("wall_clock_roofline_efficiency_pct", result)
 
   def test_apply_roofline_analysis_hbm_none_leaves_metrics_unchanged(self):
     """Verify apply_roofline_analysis gracefully skips when HBM spec is None."""
@@ -215,16 +216,16 @@ class RooflineTest(parameterized.TestCase):
     res_mem = roofline.apply_roofline_analysis(
         self.mock_benchmark, {"wall_clock_bandwidth_per_device_gb_s": 50.0}
     )
-    self.assertNotIn("peak_hbm_bw_per_device_gb_s", res_mem)
-    self.assertNotIn("wall_clock_memory_roofline_efficiency_pct", res_mem)
+    self.assertNotIn("peak_hbm_bandwidth_per_device_gb_s", res_mem)
+    self.assertNotIn("wall_clock_roofline_efficiency_pct", res_mem)
 
     # In COMPUTE mode
     self.mock_benchmark.roofline_mode = constants.RooflineMode.COMPUTE
     res_comp = roofline.apply_roofline_analysis(
         self.mock_benchmark, {"wall_clock_tflops_per_device": 50.0}
     )
-    self.assertNotIn("roofline_tflops_limit_per_device", res_comp)
-    self.assertNotIn("wall_clock_compute_roofline_efficiency_pct", res_comp)
+    self.assertNotIn("roofline_tflops_per_device", res_comp)
+    self.assertNotIn("wall_clock_roofline_efficiency_pct", res_comp)
 
   def test_apply_roofline_analysis_missing_dtype_warns_and_falls_back(self):
     """Test roofline analysis logs warning when compute dtype peak tflops is missing."""
@@ -233,11 +234,11 @@ class RooflineTest(parameterized.TestCase):
     self.mock_benchmark.hardware_spec = system.HardwareSpec(
         name=system.TpuVersion.TPU7X,
         tflops=system.TflopsSpec(peak_tflops_per_device={"bfloat16": 100.0}),
-        hbm=system.HbmSpec(peak_bw_gb_s=200.0),
+        hbm=system.HbmSpec(peak_bandwidth_gb_s=200.0),
     )
     with self.assertLogs(level="WARNING") as log_cm:
       result = roofline.apply_roofline_analysis(self.mock_benchmark, {})
-      self.assertAlmostEqual(result["roofline_tflops_limit_per_device"], 0.2)
+      self.assertAlmostEqual(result["roofline_tflops_per_device"], 0.2)
       self.assertTrue(
           any(
               "Peak TFLOPS setup is missing for dtype 'float32'" in log
@@ -254,7 +255,7 @@ class RooflineTest(parameterized.TestCase):
     self.mock_benchmark.hardware_spec = system.HardwareSpec(
         name=system.TpuVersion.TPU7X,
         tflops=system.TflopsSpec(peak_tflops_per_device={"int8": 100.0}),
-        hbm=system.HbmSpec(peak_bw_gb_s=200.0),
+        hbm=system.HbmSpec(peak_bandwidth_gb_s=200.0),
     )
     with self.assertRaisesRegex(
         KeyError, "missing peak TFLOPS for canonical fallback dtype"
@@ -271,10 +272,11 @@ class RooflineTest(parameterized.TestCase):
     self.mock_benchmark.get_arithmetic_intensity.return_value = 1.0
     metrics_mem = {"wall_clock_tflops_per_device": 3.0}
     res_mem = roofline.apply_roofline_analysis(self.mock_benchmark, metrics_mem)
-    self.assertEqual(res_mem["peak_hbm_bw_per_device_gb_s"], 3690.0)
-    self.assertAlmostEqual(res_mem["roofline_tflops_limit_per_device"], 3.69)
+    self.assertEqual(res_mem["peak_hbm_bandwidth_per_device_gb_s"], 3690.0)
+    self.assertAlmostEqual(res_mem["roofline_tflops_per_device"], 3.69)
+    self.assertEqual(res_mem["roofline_bound_by"], "hbm")
     self.assertAlmostEqual(
-        res_mem["wall_clock_compute_roofline_efficiency_pct"],
+        res_mem["wall_clock_roofline_efficiency_pct"],
         (3.0 / 3.69) * 100.0,
     )
 
@@ -285,10 +287,11 @@ class RooflineTest(parameterized.TestCase):
         self.mock_benchmark, metrics_compute
     )
     self.assertAlmostEqual(
-        res_compute["roofline_tflops_limit_per_device"], 1153.5
+        res_compute["roofline_tflops_per_device"], 1153.5
     )
+    self.assertEqual(res_compute["roofline_bound_by"], "compute")
     self.assertAlmostEqual(
-        res_compute["wall_clock_compute_roofline_efficiency_pct"],
+        res_compute["wall_clock_roofline_efficiency_pct"],
         (1000.0 / 1153.5) * 100.0,
     )
 
@@ -303,13 +306,13 @@ class RooflineTest(parameterized.TestCase):
     res_2mib = roofline.apply_roofline_analysis(
         self.mock_benchmark, metrics_2mib
     )
-    self.assertEqual(res_2mib["peak_hbm_bw_per_device_gb_s"], 3690.0)
+    self.assertEqual(res_2mib["peak_hbm_bandwidth_per_device_gb_s"], 3690.0)
     self.assertAlmostEqual(
-        res_2mib["wall_clock_memory_roofline_efficiency_pct"],
+        res_2mib["wall_clock_roofline_efficiency_pct"],
         (903.75 / 3690.0) * 100.0,
     )
     self.assertAlmostEqual(
-        res_2mib["wall_clock_memory_roofline_efficiency_pct"], 24.49, places=2
+        res_2mib["wall_clock_roofline_efficiency_pct"], 24.49, places=2
     )
 
     # 2048 MiB transfer (wall_clock_bandwidth_per_device_gb_s=3604.0)
@@ -318,18 +321,18 @@ class RooflineTest(parameterized.TestCase):
     res_2048mib = roofline.apply_roofline_analysis(
         self.mock_benchmark, metrics_2048mib
     )
-    self.assertEqual(res_2048mib["peak_hbm_bw_per_device_gb_s"], 3690.0)
+    self.assertEqual(res_2048mib["peak_hbm_bandwidth_per_device_gb_s"], 3690.0)
     self.assertAlmostEqual(
-        res_2048mib["wall_clock_memory_roofline_efficiency_pct"],
+        res_2048mib["wall_clock_roofline_efficiency_pct"],
         (3604.0 / 3690.0) * 100.0,
     )
     self.assertAlmostEqual(
-        res_2048mib["wall_clock_memory_roofline_efficiency_pct"],
+        res_2048mib["wall_clock_roofline_efficiency_pct"],
         97.67,
         places=2,
     )
     self.assertLessEqual(
-        res_2048mib["wall_clock_memory_roofline_efficiency_pct"], 100.0
+        res_2048mib["wall_clock_roofline_efficiency_pct"], 100.0
     )
 
   def test_apply_roofline_analysis_none_hardware_spec(self):
@@ -363,7 +366,7 @@ class RooflineTest(parameterized.TestCase):
     mock_hw.tflops = system.TflopsSpec(
         peak_tflops_per_device={system.DEFAULT_FALLBACK_DTYPE: 1000.0}
     )
-    mock_hw.hbm = system.HbmSpec(peak_bw_gb_s=200.0)
+    mock_hw.hbm = system.HbmSpec(peak_bandwidth_gb_s=200.0)
     mock_hw.peak_hbm_bandwidth_per_device = 200.0
     self.mock_benchmark.hardware_spec = mock_hw
 
@@ -371,7 +374,7 @@ class RooflineTest(parameterized.TestCase):
     with self.assertLogs(level="WARNING") as log_output:
       res = roofline.apply_roofline_analysis(self.mock_benchmark, metrics)
 
-    self.assertIn("roofline_tflops_limit_per_device", res)
+    self.assertIn("roofline_tflops_per_device", res)
     self.assertEqual(res["peak_tflops_per_device"], 1000.0)
     self.assertAlmostEqual(res["wall_clock_compute_utilization_pct"], 10.0)
     self.assertTrue(
@@ -387,7 +390,7 @@ class RooflineTest(parameterized.TestCase):
     mock_hw.tflops = system.TflopsSpec(
         peak_tflops_per_device={"other_dtype": 500.0}
     )
-    mock_hw.hbm = system.HbmSpec(peak_bw_gb_s=200.0)
+    mock_hw.hbm = system.HbmSpec(peak_bandwidth_gb_s=200.0)
     mock_hw.peak_hbm_bandwidth_per_device = 200.0
     self.mock_benchmark.hardware_spec = mock_hw
 
@@ -407,7 +410,7 @@ class RooflineTest(parameterized.TestCase):
             "float4_e2m1fn": None,
         }
     )
-    mock_hw.hbm = system.HbmSpec(peak_bw_gb_s=200.0)
+    mock_hw.hbm = system.HbmSpec(peak_bandwidth_gb_s=200.0)
     mock_hw.peak_hbm_bandwidth_per_device = 200.0
     self.mock_benchmark.hardware_spec = mock_hw
 
@@ -416,8 +419,9 @@ class RooflineTest(parameterized.TestCase):
       res = roofline.apply_roofline_analysis(self.mock_benchmark, metrics)
 
     self.assertEqual(res, {"wall_clock_tflops_per_device": 100.0})
-    self.assertNotIn("roofline_tflops_limit_per_device", res)
-    self.assertNotIn("wall_clock_compute_roofline_efficiency_pct", res)
+    self.assertNotIn("roofline_tflops_per_device", res)
+    self.assertNotIn("roofline_bound_by", res)
+    self.assertNotIn("wall_clock_roofline_efficiency_pct", res)
     self.assertTrue(
         any("marked unsupported" in log for log in log_output.output)
     )
@@ -434,13 +438,41 @@ class RooflineTest(parameterized.TestCase):
     mock_hw.tflops = system.TflopsSpec(
         peak_tflops_per_device={system.DEFAULT_FALLBACK_DTYPE: None}
     )
-    mock_hw.hbm = system.HbmSpec(peak_bw_gb_s=200.0)
+    mock_hw.hbm = system.HbmSpec(peak_bandwidth_gb_s=200.0)
     mock_hw.peak_hbm_bandwidth_per_device = 200.0
     self.mock_benchmark.hardware_spec = mock_hw
 
     metrics = {"wall_clock_tflops_per_device": 100.0}
     with self.assertRaises(KeyError):
       roofline.apply_roofline_analysis(self.mock_benchmark, metrics)
+
+  @parameterized.named_parameters(
+      # Ridge point: 100 TFLOPS * 1000 / 200 GB/s = 500 FLOP/byte.
+      ("below_ridge", 499.0, constants.ComputeBound.HBM),
+      ("at_ridge_tie", 500.0, constants.ComputeBound.COMPUTE),
+      ("above_ridge", 501.0, constants.ComputeBound.COMPUTE),
+      ("zero_intensity", 0.0, constants.ComputeBound.HBM),
+  )
+  def test_apply_roofline_analysis_compute_bound_by_ridge_point(
+      self, intensity, expected_bound
+  ):
+    """Verifies `roofline_bound_by` follows the ridge point, ties -> compute."""
+    self.mock_benchmark.roofline_mode = constants.RooflineMode.COMPUTE
+    self.mock_benchmark.get_compute_dtype.return_value = "bfloat16"
+    self.mock_benchmark.get_arithmetic_intensity.return_value = intensity
+    self.mock_benchmark.hardware_spec = system.HardwareSpec(
+        name=system.TpuVersion.TPU7X,
+        devices_per_chip=1,
+        tflops=system.TflopsSpec(peak_tflops_per_device={"bfloat16": 100.0}),
+        hbm=system.HbmSpec(peak_bandwidth_gb_s=200.0),
+    )
+    # No measured TFLOPS: the bound is static and emitted with the roofline.
+    res = roofline.apply_roofline_analysis(self.mock_benchmark, {})
+    self.assertEqual(res["roofline_bound_by"], expected_bound)
+    self.assertAlmostEqual(
+        res["roofline_tflops_per_device"], min(100.0, intensity * 0.2)
+    )
+    self.assertNotIn("wall_clock_roofline_efficiency_pct", res)
 
   def test_apply_roofline_analysis_network_ici_mode(self):
     """Verify NETWORK_ICI emits peak and per-domain ICI efficiency."""
@@ -452,11 +484,11 @@ class RooflineTest(parameterized.TestCase):
     }
     res = roofline.apply_roofline_analysis(self.mock_benchmark, metrics)
     self.assertEqual(res["peak_ici_bandwidth_per_chip_gb_s"], 200.0)
-    self.assertAlmostEqual(res["wall_clock_ici_roofline_efficiency_pct"], 50.0)
-    self.assertAlmostEqual(res["xprof_ici_roofline_efficiency_pct"], 75.0)
+    self.assertAlmostEqual(res["wall_clock_roofline_efficiency_pct"], 50.0)
+    self.assertAlmostEqual(res["xprof_roofline_efficiency_pct"], 75.0)
     self.assertNotIn("intensity", res)
-    self.assertNotIn("wall_clock_compute_roofline_efficiency_pct", res)
-    self.assertNotIn("wall_clock_memory_roofline_efficiency_pct", res)
+    self.assertNotIn("roofline_bound_by", res)
+    self.assertNotIn("peak_hbm_bandwidth_per_device_gb_s", res)
 
   def test_apply_roofline_analysis_network_ici_skips_missing_domain(self):
     """Verify ICI efficiency is only emitted for domains with a bandwidth."""
@@ -467,8 +499,8 @@ class RooflineTest(parameterized.TestCase):
         "xprof_bandwidth_per_chip_gb_s": None,
     }
     res = roofline.apply_roofline_analysis(self.mock_benchmark, metrics)
-    self.assertIn("wall_clock_ici_roofline_efficiency_pct", res)
-    self.assertNotIn("xprof_ici_roofline_efficiency_pct", res)
+    self.assertIn("wall_clock_roofline_efficiency_pct", res)
+    self.assertNotIn("xprof_roofline_efficiency_pct", res)
 
   def test_apply_roofline_analysis_network_ici_no_peak(self):
     """Verify no ICI keys are added when the benchmark has no modeled peak."""
@@ -590,7 +622,7 @@ class RooflineTest(parameterized.TestCase):
       hbm_bw = result[f"{domain}_hbm_bandwidth_per_device_gb_s"]
       compute_util = result[f"{domain}_compute_utilization_pct"]
       hbm_util = result[f"{domain}_hbm_utilization_pct"]
-      efficiency = result[f"{domain}_compute_roofline_efficiency_pct"]
+      efficiency = result[f"{domain}_roofline_efficiency_pct"]
       expected_hbm_bw = (bytes_moved / latency_s) / 1e9
       expected_compute_util = (
           ((flops / latency_s) / 1e12) / expected_peak_tflops * 100.0
@@ -608,6 +640,11 @@ class RooflineTest(parameterized.TestCase):
       )
 
     self.assertGreater(result[f"xprof_{binding_metric}"], 100.0)
+    # The bound is the resource of the binding utilization.
+    self.assertEqual(
+        result["roofline_bound_by"],
+        binding_metric.removesuffix("_utilization_pct"),
+    )
 
 
 if __name__ == "__main__":
