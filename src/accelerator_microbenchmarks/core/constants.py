@@ -86,9 +86,11 @@ class RooflineMode(str, enum.Enum):
       performance regression.
     NETWORK_ICI: ICI-bound roofline analysis comparing the measured collective
       bus bandwidth per chip against a collective-specific theoretical ICI peak
-      supplied by the benchmark (currently only `all_to_all`, whose peak is
-      bounded by bisection bandwidth). Emits `peak_ici_bandwidth_per_chip_gb_s`
-      and `<domain>_roofline_efficiency_pct`.
+      supplied by the benchmark (`all_to_all`, bounded by bisection
+      bandwidth; `all_gather`, `reduce_scatter` and `all_reduce`, bounded by
+      the per-chip links on the replica group's axes). Emits
+      `peak_ici_bandwidth_per_chip_gb_s` and
+      `<domain>_roofline_efficiency_pct`.
     HOST_DEVICE_LINK: Host<->device transfer roofline: the measured bandwidth
       at the active measurement scope is compared against the host link peak
       of the chips involved, as supplied by the benchmark. Emits
