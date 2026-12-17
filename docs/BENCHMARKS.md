@@ -79,7 +79,7 @@ theoretical bound in the same columns:
 | Column | Meaning |
 | :--- | :--- |
 | `<timing_domain>_roofline_efficiency_pct` | Achieved throughput as a percentage of the benchmark's modeled bound (`achieved / bound × 100`). Never clamped: values above `100%` point to an inaccurate peak, byte, or FLOP model, or too-short timing. |
-| `peak_<resource>_bandwidth_per_<scope>_gb_s`, `peak_tflops_per_device` | Theoretical peak the efficiency is compared against, e.g. `peak_hbm_bandwidth_per_device_gb_s` (`hbm`, memory-bound compute ops), `peak_ici_bandwidth_per_chip_gb_s` (`all_to_all`), `peak_link_bandwidth_per_<scope>_gb_s` (`host_to_device`, `device_to_host`). |
+| `peak_<resource>_bandwidth_per_<scope>_gb_s`, `peak_tflops_per_device` | Theoretical peak the efficiency is compared against, e.g. `peak_hbm_bandwidth_per_device_gb_s` (`hbm`, memory-bound compute ops), `peak_ici_bandwidth_per_chip_gb_s` (ICI collectives: `all_reduce`, `all_gather`, `all_to_all`, `reduce_scatter`), `peak_link_bandwidth_per_<scope>_gb_s` (`host_to_device`, `device_to_host`). |
 | `roofline_tflops_per_device` | Compute-roofline benchmarks (`gemm` family, attention, components): `min(peak_tflops_per_device, intensity × peak_hbm_bandwidth_per_device_gb_s / 1000)`. |
 | `roofline_bound_by` | Which resource sets the bound: `compute` or `hbm` on compute-roofline benchmarks (`compute` when `intensity` is at or above the ridge point `peak_tflops_per_device × 1000 / peak_hbm_bandwidth_per_device_gb_s`), `pcie` on `host_to_device` / `device_to_host`. Not emitted where the peak column already names the resource. |
 
@@ -672,7 +672,8 @@ and $$C$$ sending rings per chip ($$2$$ for `parallel` dual-device, else $$1$$;
     - `{wall_clock|xprof}_bandwidth_per_chip_gb_s` — Effective external ICI bus
         bandwidth per physical TPU chip (`GB/s`).
     - `peak_ici_bandwidth_per_chip_gb_s` and
-        `{wall_clock|xprof}_roofline_efficiency_pct` (`all_to_all` only).
+        `{wall_clock|xprof}_roofline_efficiency_pct` (`summary.csv` /
+        `detailed.json` only).
 - **Benchmark Attributes**:
     - `shard_size_mib` (`S / 2^20`) and `transfer_size_per_chip_mib` (`MiB`).
     - `replica_group_rank` — Devices per replica group (`R`): product of the
@@ -715,7 +716,10 @@ $$R$$.
     `transfer_size_per_chip_mib`, and bandwidth are not comparable.
 - **Reported Metrics**: `{wall_clock|xprof}_bandwidth_per_chip_gb_s`,
     `shard_size_mib` ($$S / 2^{20}$$), `transfer_size_per_chip_mib`,
-    `replica_group_rank`, `replica_group_type`, and `requested_matrix_dim`.
+    `replica_group_rank`, `replica_group_type`, and `requested_matrix_dim`;
+    plus `peak_ici_bandwidth_per_chip_gb_s` and
+    `{wall_clock|xprof}_roofline_efficiency_pct` (`summary.csv` /
+    `detailed.json` only).
 
 **Example Config (`tpums benchmark run-config`):**
 [`configs/tpu7x/2x2x1/reduce_scatter.yaml`](../configs/tpu7x/2x2x1/reduce_scatter.yaml)
