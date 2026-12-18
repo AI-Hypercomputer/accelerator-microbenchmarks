@@ -360,8 +360,8 @@ class BaseCollectiveBenchmark(
     return jax.named_scope(constants.MARKER)
 
   def _get_input_shape(self) -> tuple[int, ...]:
-    """Returns the per-device input shape, `(matrix_dim, 8, 128)`."""
-    return (self.config.matrix_dim, _BASE_N, _BASE_K)
+    """Returns the per-device input shape, `(matrix_dim, sublane_count, 128)`."""
+    return (self.config.matrix_dim, self.hardware_spec.sublane_count, _BASE_K)
 
   def _get_input_sharding(self) -> jax.sharding.NamedSharding:
     """Returns the input sharding: replicated, a full input on every device."""
