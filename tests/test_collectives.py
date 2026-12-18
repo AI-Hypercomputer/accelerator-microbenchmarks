@@ -500,6 +500,18 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
     self.assertEqual(data.shape, (64, 8, 128))
     self.assertEqual(data.dtype, jnp.dtype(dtype))
 
+  def test_input_shape_uses_hardware_spec_sublane_count(self):
+    """Verify collective input shape and byte size use hardware sublane_count."""
+    spec_16 = dataclasses.replace(system.TPU7X_HARDWARE_SPEC, sublane_count=16)
+    config = collectives.ReduceScatterParams(matrix_dim=64, dtype="bfloat16")
+    bm = collectives.ReduceScatterBenchmark(
+        config=config, hardware_spec=spec_16, mesh=self.mock_mesh
+    )
+    bm.setup()
+    (data,) = bm.generate_inputs()
+    self.assertEqual(data.shape, (64, 16, 128))
+    self.assertEqual(bm._get_shard_size_bytes(), 64 * 16 * 128 * 2)  # pylint: disable=protected-access
+
   @parameterized.named_parameters(
       ("sum", "sum", 4.0),
       ("mean", "mean", 1.0),

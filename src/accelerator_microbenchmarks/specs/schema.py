@@ -141,6 +141,8 @@ class HardwareSpec:
   name: TpuVersionBase
   topology_dimension: int = 3
   devices_per_chip: int = 1
+  # Native TensorCore vector register sublane count (2nd-minor tile dimension).
+  sublane_count: int = 8
   tflops: TflopsSpec | None = None
   ici: IciSpec | None = None
   # `None` when the host link is not PCIe or its bandwidth has not been
