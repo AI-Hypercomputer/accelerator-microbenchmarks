@@ -4,12 +4,75 @@ import gzip
 import io
 import json
 import os
+import subprocess
 from unittest import mock
 
 from absl.testing import absltest
+from accelerator_microbenchmarks.core import pathways
 from accelerator_microbenchmarks.core import profiler
+from accelerator_microbenchmarks.core import xplane_proto
 
 import os
+
+
+def _build_worker_xspace(xplane_module, *, marker_dur_ps=2_500_000_000):
+  """Builds a realistic worker XSpace proto with /device:TPU:0 and /host:CPU."""
+  space = xplane_module.XSpace()
+  tpu = space.planes.add(id=0, name="worker-0-1 /device:TPU:0")
+  tpu.stat_metadata[1].id = 1
+  tpu.stat_metadata[1].name = "tf_op"
+  tpu.stat_metadata[2].id = 2
+  tpu.stat_metadata[2].name = "device_offset_ps"
+  tpu.stat_metadata[3].id = 3
+  tpu.stat_metadata[3].name = "device_duration_ps"
+  tpu.stat_metadata[4].id = 4
+  tpu.stat_metadata[4].name = "hlo_category"
+  tpu.stat_metadata[5].id = 5
+  tpu.stat_metadata[5].name = "collective"
+
+  tpu.event_metadata[1].id = 1
+  tpu.event_metadata[1].name = "jit_all_reduce_fn(123)"
+  tpu.event_metadata[2].id = 2
+  tpu.event_metadata[2].name = "%all-reduce = bf16[1024] all-reduce(%param)"
+  tpu.event_metadata[2].display_name = "all-reduce"
+  tpu.event_metadata[2].stats.add(
+      metadata_id=1, str_value=f"jit(all_reduce_fn)/{profiler.MARKER}/op"
+  )
+  tpu.event_metadata[2].stats.add(metadata_id=4, ref_value=5)
+  tpu.event_metadata[3].id = 3
+  tpu.event_metadata[3].name = "async-copy"
+  tpu.event_metadata[3].stats.add(
+      metadata_id=1, str_value=f"jit(all_reduce_fn)/{profiler.MARKER}/async"
+  )
+
+  modules_line = tpu.lines.add(id=1, name="XLA Modules", timestamp_ns=0)
+  mod_ev = modules_line.events.add(
+      metadata_id=1, offset_ps=1_000_000_000, duration_ps=5_000_000_000
+  )
+  mod_ev.stats.add(metadata_id=2, int64_value=900_000_000)
+  mod_ev.stats.add(metadata_id=3, int64_value=5_000_000_000)
+
+  ops_line = tpu.lines.add(id=2, name="XLA Ops", timestamp_ns=0)
+  op_ev = ops_line.events.add(
+      metadata_id=2, offset_ps=1_500_000_000, duration_ps=3_000_000_000
+  )
+  op_ev.stats.add(metadata_id=2, int64_value=1_200_000_000)
+  op_ev.stats.add(metadata_id=3, int64_value=marker_dur_ps)
+
+  # Async XLA Ops line must be ignored, matching ConvertXPlaneToTraceEvents.
+  async_line = tpu.lines.add(id=3, name="Async XLA Ops", timestamp_ns=0)
+  async_ev = async_line.events.add(
+      metadata_id=3, offset_ps=1_100_000_000, duration_ps=4_500_000_000
+  )
+  async_ev.stats.add(metadata_id=2, int64_value=1_000_000_000)
+  async_ev.stats.add(metadata_id=3, int64_value=4_500_000_000)
+
+  host = space.planes.add(id=10, name="/host:CPU")
+  host.event_metadata[1].id = 1
+  host.event_metadata[1].name = "host_step"
+  host_line = host.lines.add(id=1, name="Main", timestamp_ns=0)
+  host_line.events.add(metadata_id=1, offset_ps=0, duration_ps=9_000_000_000)
+  return space
 
 
 def _parse_xprof_durations(
@@ -749,6 +812,445 @@ class ProfilerTest(absltest.TestCase):
     self.assertEqual(trace.fallback_pid, 1)
     self.assertEqual(trace.device_step_durations_ms(0), [0.15])
     self.assertEqual(trace.device_step_durations_ms(1), [])
+
+  def test_select_worker_xplane_uris_filters_to_workers_only(self):
+    """Verifies only Pathways worker `server-*.<n>.<m>.xplane.pb` URIs match."""
+    prefix = "gs://b/x/plugins/profile/2026_12_14_00_00_00/"
+    worker_uris = [
+        prefix + "server-j-pathways-worker-0-1.0.0.xplane.pb",
+        prefix + "server-gke-tpu-030c92e6-bk7p.0.0.xplane.pb",
+    ]
+    non_worker_uris = [
+        prefix + "server-j-pathways-head-0-0.xplane.pb",
+        prefix + "client.j-pathways-head-0-0.xplane.pb",
+        prefix + "j-pathways-head-0-0.xplane.pb",
+        prefix + "server-gke-tpu-030c92e6-bk7p.0.0.SSTABLE",
+    ]
+    self.assertEqual(
+        pathways.select_worker_xplane_uris(worker_uris + non_worker_uris),
+        sorted(worker_uris),
+    )
+
+  def test_select_worker_xplane_uris_sorts_by_numeric_suffix_before_pod_hash(
+      self,
+  ):
+    """Verifies `(n, m)` numeric order beats alphabetical GKE pod hashes."""
+    prefix = "gs://b/x/plugins/profile/t1/"
+    worker_10_0 = prefix + "server-gke-tpu-000b.10.0.xplane.pb"
+    worker_1_0 = prefix + "server-gke-tpu-000a.1.0.xplane.pb"
+    worker_0_1 = prefix + "server-gke-tpu-zzzz.0.1.xplane.pb"
+    worker_0_0 = prefix + "server-gke-tpu-ffff.0.0.xplane.pb"
+    self.assertEqual(
+        pathways.select_worker_xplane_uris(
+            [worker_10_0, worker_1_0, worker_0_1, worker_0_0]
+        ),
+        [worker_0_0, worker_0_1, worker_1_0, worker_10_0],
+    )
+
+  def test_load_all_pathways_xprof_traces_polls_all_workers_in_suffix_order(
+      self,
+  ):
+    """Verifies multi-worker polling waits for inferred worker count and orders by `(n, m)`."""
+    local_dir = self.create_tempdir().full_path
+    profile_dir = os.path.join(local_dir, "plugins", "profile", "t1")
+    os.makedirs(profile_dir)
+    worker_1_path = os.path.join(
+        profile_dir, "server-gke-tpu-000a.1.0.xplane.pb"
+    )
+    worker_0_path = os.path.join(
+        profile_dir, "server-gke-tpu-ffff.0.0.xplane.pb"
+    )
+    w0_bytes = _build_worker_xspace(
+        xplane_proto.xplane_pb2, marker_dur_ps=1_500_000_000
+    ).SerializeToString()
+    w1_bytes = _build_worker_xspace(
+        xplane_proto.xplane_pb2, marker_dur_ps=2_750_000_000
+    ).SerializeToString()
+    # Worker 1 arrives first; worker 0 arrives on the second poll.
+    with open(worker_1_path, "wb") as f:
+      f.write(w1_bytes)
+    clock = [0.0]
+
+    def fake_sleep(seconds):
+      clock[0] += seconds
+      with open(worker_0_path, "wb") as f:
+        f.write(w0_bytes)
+
+    with (
+        mock.patch.dict(os.environ, {"JAX_PLATFORMS": "proxy"}),
+        mock.patch.object(
+            profiler.time, "monotonic", side_effect=lambda: clock[0]
+        ),
+        mock.patch.object(profiler.time, "sleep", side_effect=fake_sleep),
+    ):
+      traces = profiler.load_all_pathways_xprof_traces(
+          local_dir, expected_devices=2
+      )
+
+    self.assertLen(traces, 2)
+    self.assertEqual(traces[0].device_step_durations_ms(0), [1.5])
+    self.assertEqual(traces[1].device_step_durations_ms(0), [2.75])
+    self.assertGreater(clock[0], 0.0)
+
+  def test_normalize_process_name_strips_host_prefix_only(self):
+    """Verifies host-prefixed device names normalize while other names stay."""
+    self.assertEqual(
+        pathways.normalize_process_name("worker-0-2 /device:TPU:0"),
+        "/device:TPU:0",
+    )
+    self.assertEqual(
+        pathways.normalize_process_name("/device:TPU:0"), "/device:TPU:0"
+    )
+    self.assertEqual(
+        pathways.normalize_process_name("#Chip0 Host Interface"),
+        "#Chip0 Host Interface",
+    )
+
+  def test_xspace_to_trace_dict_extracts_device_time_in_g3_and_oss_pb2(self):
+    """Verifies XSpace conversion extracts device time for Google3 and OSS."""
+    oss_xplane_pb2 = xplane_proto._build_xplane_pb2()  # pylint: disable=protected-access
+    for label, mod in (
+        ("google3", xplane_proto.xplane_pb2),
+        ("oss", oss_xplane_pb2),
+    ):
+      with self.subTest(label):
+        raw = _build_worker_xspace(
+            mod, marker_dur_ps=2_500_000_000
+        ).SerializeToString()
+        parsed = mod.XSpace()
+        parsed.ParseFromString(raw)
+        trace_dict = pathways.xspace_to_trace_dict(parsed)
+        events = trace_dict["traceEvents"]
+        # Verify ref_value resolved to string stat and Async XLA Ops skipped.
+        op_events = [e for e in events if e.get("name") == "all-reduce"]
+        self.assertLen(op_events, 1)
+        self.assertEqual(op_events[0]["args"]["hlo_category"], "collective")
+        self.assertEqual(
+            [e for e in events if e.get("name") == "async-copy"], []
+        )
+        # Verify profiler extracts on-device duration (2.5 ms, not 3.0 ms).
+        with mock.patch.object(
+            profiler, "_load_xprof_trace", return_value=trace_dict
+        ):
+          self.assertEqual(_parse_xprof_durations("/unused"), [2.5])
+
+  def test_pathways_gcs_polls_worker_xplane_and_ignores_client_traces(self):
+    """Verifies Pathways polling waits for worker `.xplane.pb` and skips head."""
+    worker_uri = (
+        "gs://my-bucket/xprof/run1/plugins/profile/t1/"
+        "server-j-pathways-worker-0-1.0.0.xplane.pb"
+    )
+    client_uri = (
+        "gs://my-bucket/xprof/run1/plugins/profile/t1/"
+        "client.j-pathways-head-0-0.xplane.pb"
+    )
+    head_uri = (
+        "gs://my-bucket/xprof/run1/plugins/profile/t1/"
+        "server-j-pathways-head-0-0.xplane.pb"
+    )
+    xplane_bytes = _build_worker_xspace(
+        xplane_proto.xplane_pb2, marker_dur_ps=1_750_000_000
+    ).SerializeToString()
+    listings = [
+        [client_uri, head_uri],
+        [client_uri, head_uri, worker_uri],
+    ]
+    clock = [0.0]
+
+    def fake_sleep(seconds):
+      clock[0] += seconds
+
+    with (
+        mock.patch.dict(os.environ, {"JAX_PLATFORMS": "proxy"}),
+        mock.patch.object(
+            profiler, "list_gcs_files", side_effect=listings, autospec=True
+        ) as mock_list,
+        mock.patch.object(
+            profiler,
+            "read_gcs_bytes",
+            return_value=xplane_bytes,
+            autospec=True,
+        ) as mock_read,
+        mock.patch.object(
+            profiler.time, "monotonic", side_effect=lambda: clock[0]
+        ),
+        mock.patch.object(profiler.time, "sleep", side_effect=fake_sleep),
+    ):
+      result = _parse_xprof_durations("gs://my-bucket/xprof/run1")
+
+    self.assertEqual(result, [1.75])
+    self.assertEqual(mock_list.call_count, 2)
+    mock_read.assert_called_once_with(worker_uri)
+
+  def test_pathways_gcs_timeout_returns_none_without_falling_back_to_json_gz(
+      self,
+  ):
+    """Verifies Pathways returns None on timeout instead of reading json.gz."""
+    with (
+        mock.patch.dict(os.environ, {"JAX_PLATFORMS": "proxy"}),
+        mock.patch.object(pathways, "WORKER_XPLANE_WAIT_S", 0.0),
+        mock.patch.object(
+            profiler,
+            "list_gcs_files",
+            return_value=[
+                "gs://my-bucket/xprof/plugins/profile/t1/"
+                "client.head-0.xplane.pb"
+            ],
+            autospec=True,
+        ) as mock_list,
+    ):
+      self.assertIsNone(profiler.load_xprof_trace("gs://my-bucket/xprof"))
+    mock_list.assert_called_once_with("gs://my-bucket/xprof", ".xplane.pb")
+
+  def test_pathways_local_posix_polls_worker_xplane_and_skips_json_gz(self):
+    """Verifies Pathways polls local POSIX dirs for worker `.xplane.pb`."""
+    local_dir = self.create_tempdir().full_path
+    profile_dir = os.path.join(local_dir, "plugins", "profile", "t1")
+    os.makedirs(profile_dir)
+    # Write client `.trace.json.gz` and head `.xplane.pb` that must be ignored.
+    with gzip.open(
+        os.path.join(profile_dir, "client.head-0.trace.json.gz"), "wt"
+    ) as f:
+      json.dump({"traceEvents": []}, f)
+    with open(os.path.join(profile_dir, "client.head-0.xplane.pb"), "wb") as f:
+      f.write(b"client")
+    with open(os.path.join(profile_dir, "server-head-0.xplane.pb"), "wb") as f:
+      f.write(b"head")
+
+    worker_path = os.path.join(
+        profile_dir, "server-j-pathways-worker-0-1.0.0.xplane.pb"
+    )
+    xplane_bytes = _build_worker_xspace(
+        xplane_proto.xplane_pb2, marker_dur_ps=1_750_000_000
+    ).SerializeToString()
+    clock = [0.0]
+
+    def fake_sleep(seconds):
+      clock[0] += seconds
+      with open(worker_path, "wb") as f:
+        f.write(xplane_bytes)
+
+    with (
+        mock.patch.dict(os.environ, {"JAX_PLATFORMS": "proxy"}),
+        mock.patch.object(
+            profiler.time, "monotonic", side_effect=lambda: clock[0]
+        ),
+        mock.patch.object(profiler.time, "sleep", side_effect=fake_sleep),
+    ):
+      result = _parse_xprof_durations(local_dir)
+
+    self.assertEqual(result, [1.75])
+    self.assertGreater(clock[0], 0.0)
+
+  def test_pathways_local_posix_timeout_returns_none_without_json_gz_fallback(
+      self,
+  ):
+    """Verifies Pathways local POSIX timeout never falls back to client json.gz."""
+    local_dir = self.create_tempdir().full_path
+    with gzip.open(
+        os.path.join(local_dir, "client.head-0.trace.json.gz"), "wt"
+    ) as f:
+      json.dump(
+          {
+              "traceEvents": [{
+                  "pid": 1,
+                  "name": "process_name",
+                  "args": {"name": "/host:CPU"},
+              }]
+          },
+          f,
+      )
+    with open(os.path.join(local_dir, "client.head-0.xplane.pb"), "wb") as f:
+      f.write(b"")
+
+    with (
+        mock.patch.dict(os.environ, {"JAX_PLATFORMS": "proxy"}),
+        mock.patch.object(pathways, "WORKER_XPLANE_WAIT_S", 0.0),
+    ):
+      self.assertIsNone(profiler.load_xprof_trace(local_dir))
+
+  def test_load_xprof_trace_from_gcs_non_pathways_json_gz_fallback(self):
+    """Verifies non-Pathways gs:// dirs still parse .json.gz via gcloud."""
+    marker = profiler.MARKER
+    payload = gzip.compress(
+        json.dumps({
+            "traceEvents": [
+                {
+                    "pid": 1,
+                    "name": "process_name",
+                    "args": {"name": "worker-0 /device:TPU:0"},
+                },
+                {"pid": 1, "name": "jit_step1", "ts": 1000, "dur": 5000},
+                {
+                    "pid": 1,
+                    "ts": 1500,
+                    "dur": 2500,
+                    "args": {"tf_op": f"pw_{marker}_op"},
+                },
+            ]
+        }).encode("utf-8")
+    )
+
+    def fake_run(cmd, **kwargs):
+      del kwargs
+      if cmd[:3] == ["gcloud", "storage", "ls"]:
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=(
+                "gs://my-bucket/xprof/run1/plugins/profile/t1/"
+                "host0.trace.json.gz\n"
+            ),
+            stderr="",
+        )
+      if cmd[:3] == ["gcloud", "storage", "cat"]:
+        return subprocess.CompletedProcess(cmd, 0, stdout=payload, stderr=b"")
+      raise AssertionError(f"Unexpected command: {cmd}")
+
+    with (
+        mock.patch.dict(os.environ, {"JAX_PLATFORMS": ""}),
+        mock.patch.dict("sys.modules", {"google.cloud": None}),
+        mock.patch.object(
+            profiler.subprocess, "run", side_effect=fake_run, autospec=True
+        ),
+    ):
+      result = _parse_xprof_durations("gs://my-bucket/xprof/run1")
+    self.assertEqual(result, [2.5])
+
+  def test_step_durations_prefer_device_clock_events_over_derived_lines(self):
+    """Verifies device-clock events take precedence over derived trace lines."""
+    marker = profiler.MARKER
+    trace = profiler.load_xprof_trace(
+        self._write_trace([
+            {
+                "pid": 1,
+                "name": "process_name",
+                "args": {"name": "/device:TPU:0"},
+            },
+            {
+                "pid": 1,
+                "tid": 1,
+                "name": "thread_name",
+                "args": {"name": "XLA Modules"},
+            },
+            {
+                "pid": 1,
+                "tid": 1,
+                "name": "jit_step",
+                "ts": 1000.0,
+                "dur": 5000.0,
+                "args": {
+                    "device_offset_ps": 1_000_000_000,
+                    "device_duration_ps": 5_000_000_000,
+                },
+            },
+            {
+                "pid": 1,
+                "tid": 2,
+                "name": "all-reduce",
+                "ts": 1200.0,
+                "dur": 2000.0,
+                "args": {
+                    "tf_op": f"{marker}_op",
+                    "device_offset_ps": 1_200_000_000,
+                    "device_duration_ps": 2_000_000_000,
+                },
+            },
+            # Derived scope event without device timestamps, offset by 500 us.
+            {
+                "pid": 1,
+                "tid": 3,
+                "name": f"{marker}_scope",
+                "ts": 1700.0,
+                "dur": 2000.0,
+                "args": {},
+            },
+        ])
+    )
+    self.assertIsNotNone(trace)
+    self.assertEqual(trace.device_step_durations_ms(0), [2.0])
+
+  def test_load_xprof_trace_from_gcs_missing_returns_none(self):
+    """Verifies empty gs:// XProf directories return None cleanly."""
+    with (
+        mock.patch.dict(os.environ, {"JAX_PLATFORMS": ""}),
+        mock.patch.object(
+            profiler, "list_gcs_files", return_value=[], autospec=True
+        ),
+    ):
+      self.assertIsNone(profiler.load_xprof_trace("gs://my-bucket/empty"))
+
+  def test_load_xprof_trace_from_gcs_corrupt_json_gz_returns_none(self):
+    """Verifies truncated or corrupt GCS .json.gz files return None cleanly."""
+    valid_gz = gzip.compress(b'{"traceEvents": []}')
+    truncated_gz = valid_gz[:-4]
+    corrupt_deflate = valid_gz[:10] + b"\xff\xff\xff\xff" + valid_gz[-8:]
+
+    for label, payload in (
+        ("truncated", truncated_gz),
+        ("corrupt_deflate", corrupt_deflate),
+    ):
+      with self.subTest(label):
+        with (
+            mock.patch.dict(os.environ, {"JAX_PLATFORMS": ""}),
+            mock.patch.object(
+                profiler,
+                "list_gcs_files",
+                side_effect=lambda _, suffix: (
+                    ["gs://my-bucket/run/host0.trace.json.gz"]
+                    if suffix == ".json.gz"
+                    else []
+                ),
+                autospec=True,
+            ),
+            mock.patch.object(
+                profiler,
+                "read_gcs_bytes",
+                return_value=payload,
+                autospec=True,
+            ),
+        ):
+          self.assertIsNone(profiler.load_xprof_trace("gs://my-bucket/run"))
+
+  def test_gcs_helpers_reject_non_gcs_and_pass_double_dash_to_gcloud(self):
+    """Verifies _parse_gcs_uri rejects non-gs:// URIs and gcloud passes --."""
+    with self.assertRaisesRegex(ValueError, "must start with 'gs://'"):
+      profiler.list_gcs_files("--flag=value", ".xplane.pb")
+    with self.assertRaisesRegex(ValueError, "must start with 'gs://'"):
+      profiler.read_gcs_bytes("/local/path/file.xplane.pb")
+
+    seen_cmds: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+      del kwargs
+      seen_cmds.append(list(cmd))
+      if cmd[:3] == ["gcloud", "storage", "ls"]:
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout="gs://my-bucket/dir/a.xplane.pb\n", stderr=""
+        )
+      return subprocess.CompletedProcess(cmd, 0, stdout=b"bytes", stderr=b"")
+
+    with (
+        mock.patch.dict("sys.modules", {"google.cloud": None}),
+        mock.patch.object(
+            profiler.subprocess, "run", side_effect=fake_run, autospec=True
+        ),
+    ):
+      self.assertEqual(
+          profiler.list_gcs_files("gs://my-bucket/dir", ".xplane.pb"),
+          ["gs://my-bucket/dir/a.xplane.pb"],
+      )
+      self.assertEqual(
+          profiler.read_gcs_bytes("gs://my-bucket/dir/a.xplane.pb"), b"bytes"
+      )
+    self.assertEqual(
+        seen_cmds[0],
+        ["gcloud", "storage", "ls", "-r", "--", "gs://my-bucket/dir/**"],
+    )
+    self.assertEqual(
+        seen_cmds[1],
+        ["gcloud", "storage", "cat", "--", "gs://my-bucket/dir/a.xplane.pb"],
+    )
 
 
 if __name__ == "__main__":

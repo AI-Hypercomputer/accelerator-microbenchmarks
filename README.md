@@ -237,9 +237,15 @@ tpums benchmark run-config configs/sample_configs/parameter_sweep.yaml \
         - **YAML Config (`tpums benchmark run-config`)**: Set
             `xprof_timing: true` inside the YAML `benchmark:` block.
     2. **Set Trace Output Directory (`--xprof_dir <path>`, optional)**:
-        Directory to save TensorBoard / XProf hardware trace files
-        (`.xplane.pb`). Defaults to `/tmp/tensorboard`; **only active when XProf
-        timing is enabled**.
+        Directory to save TensorBoard and XProf hardware trace files
+        (`.trace.json.gz` and `.xplane.pb`). Supports local POSIX paths and
+        Google Cloud Storage (`gs://`) URIs (both supported for Pathways
+        single-controller profiling; polls for Pathways worker
+        `server-*.<n>.<m>.xplane.pb` profiles and converts them to Chrome
+        trace events with pure protobuf, reading `gs://` traces through
+        `google.cloud.storage` when installed or falling back to
+        `gcloud storage`). Defaults to `/tmp/tensorboard`; **only active when
+        XProf timing is enabled**.
     3. **Device Timing Aggregation (`--xprof_device_timing_aggregation <mode>` /
         `xprof_device_timing_aggregation: <mode>`, optional)**: Controls how
         XProf kernel durations are aggregated across devices into a per-step

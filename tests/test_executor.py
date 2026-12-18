@@ -8,6 +8,8 @@ import os
 import shutil
 import tempfile
 import time
+import types
+from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
@@ -15,6 +17,7 @@ from accelerator_microbenchmarks.core import base
 from accelerator_microbenchmarks.core import config as config_module
 from accelerator_microbenchmarks.core import constants
 from accelerator_microbenchmarks.core import executor
+from accelerator_microbenchmarks.core import pathways
 from accelerator_microbenchmarks.core import profiler
 from accelerator_microbenchmarks.core import system
 from accelerator_microbenchmarks.tests import test_report_utils
@@ -2032,6 +2035,493 @@ class PostRunProcessingTest(absltest.TestCase):
         ["run_op", "block"],
     )
     self.assertEqual(events[post_exit + 1], "hook:2")
+
+
+class PathwaysExecutorTest(absltest.TestCase):
+  """Tests for Pathways proxy device mapping and trace startup handling."""
+
+  def setUp(self):
+    super().setUp()
+    self._platform_patcher = mock.patch(
+        "accelerator_microbenchmarks.core.platform.get_platform_info",
+        return_value=test_report_utils.DEFAULT_TEST_PLATFORM_INFO,
+    )
+    self._platform_patcher.start()
+
+  def tearDown(self):
+    self._platform_patcher.stop()
+    super().tearDown()
+
+  def test_proxy_devices_without_local_hardware_id_use_device_id(self):
+    """Verifies proxy devices map via device.id and drop untraced workers."""
+    proxy_devs = [
+        mock.MagicMock(id=i, process_index=0, local_hardware_id=None)
+        for i in range(8)
+    ]
+    # Simulate a multi-host Pathways slice: worker 0 only traces devices 0..3.
+    trace = profiler.XprofTrace(
+        timing_events_by_pid={
+            1: [{
+                "pid": 1,
+                "ts": 1000.0,
+                "dur": 2500.0,
+                "args": {
+                    "device_offset_ps": 1_000_000_000,
+                    "device_duration_ps": 2_500_000_000,
+                },
+            }]
+        },
+        step_spans_by_pid={1: [(500.0, 5000.0)]},
+        process_pids={
+            "/device:TPU:0": 1,
+            "/device:TPU:1": 2,
+            "/device:TPU:2": 3,
+            "/device:TPU:3": 4,
+            "/host:CPU": 1000,
+        },
+        fallback_pid=1,
+    )
+    bm = DummyBenchmark(
+        xprof_config=base.XprofConfig(
+            xprof_timing=True, xprof_dir="gs://bucket/run"
+        )
+    )
+    with (
+        mock.patch.dict(os.environ, {"JAX_PLATFORMS": "proxy"}),
+        mock.patch.object(jax, "local_devices", return_value=proxy_devs),
+        mock.patch.object(jax, "process_index", return_value=0),
+        mock.patch.object(
+            profiler, "load_xprof_trace", return_value=trace, autospec=True
+        ),
+    ):
+      result = bm.executor.get_xprof_durations("gs://bucket/run")
+
+    self.assertEqual(result.durations, [2.5])
+    self.assertIsNotNone(result.measured_device)
+    self.assertEqual(result.measured_device.label, "process_0/TPU:0")
+    self.assertIsNone(result.per_local_device_durations)
+
+  def test_mcjax_device_without_local_hardware_id_raises(self):
+    """Verifies non-Pathways devices missing local_hardware_id still raise."""
+    bad_devs = [mock.MagicMock(id=0, process_index=0, local_hardware_id=None)]
+    bm = DummyBenchmark(xprof_config=base.XprofConfig(xprof_timing=True))
+    with (
+        mock.patch.dict(os.environ, {"JAX_PLATFORMS": ""}),
+        mock.patch.object(jax, "local_devices", return_value=bad_devs),
+        mock.patch.object(jax, "process_index", return_value=0),
+        mock.patch.object(
+            profiler, "load_xprof_trace", return_value=None, autospec=True
+        ),
+    ):
+      with self.assertRaisesRegex(ValueError, "has no local_hardware_id"):
+        bm.executor.get_xprof_durations("/tmp/fake")
+
+  def test_execute_waits_for_pathways_tracers_only_when_traced(self):
+    """Verifies execute() waits for Pathways device tracers when tracing."""
+    bm = DummyBenchmark(
+        config=base.BaseBenchmarkParams(
+            warmup_tries=0, num_runs=1, min_duration_s=0.0
+        ),
+        xprof_config=base.XprofConfig(
+            xprof_timing=True, xprof_dir="gs://bucket/run"
+        ),
+    )
+    inputs = bm.generate_inputs()
+    with (
+        mock.patch.dict(os.environ, {"JAX_PLATFORMS": "proxy"}),
+        mock.patch.object(
+            jax.profiler, "trace", return_value=contextlib.nullcontext()
+        ),
+        mock.patch.object(executor.time, "sleep") as mock_sleep,
+    ):
+      bm.executor.execute(inputs, "gs://bucket/run")
+    mock_sleep.assert_called_once_with(pathways.TRACE_STARTUP_DELAY_S)
+
+  def test_pathways_non_default_aggregations_and_untraced_measured_device(self):
+    """Verifies Pathways filters untraced devices across all aggregation modes."""
+    proxy_devs = [
+        mock.MagicMock(id=i, process_index=0, local_hardware_id=None)
+        for i in range(4)
+    ]
+    # Only devices 0 and 1 are traced on worker 0; devices 2 and 3 are remote.
+    trace = profiler.XprofTrace(
+        timing_events_by_pid={
+            1: [{
+                "pid": 1,
+                "ts": 1000.0,
+                "dur": 2000.0,
+                "args": {
+                    "device_offset_ps": 1_000_000_000,
+                    "device_duration_ps": 2_000_000_000,
+                },
+            }],
+            2: [{
+                "pid": 2,
+                "ts": 1000.0,
+                "dur": 3500.0,
+                "args": {
+                    "device_offset_ps": 1_000_000_000,
+                    "device_duration_ps": 3_500_000_000,
+                },
+            }],
+        },
+        step_spans_by_pid={1: [(500.0, 5000.0)], 2: [(500.0, 5000.0)]},
+        process_pids={"/device:TPU:0": 1, "/device:TPU:1": 2},
+        fallback_pid=1,
+    )
+
+    with self.subTest("local_slowest_per_step"):
+      bm = DummyBenchmark(
+          xprof_config=base.XprofConfig(
+              xprof_timing=True,
+              xprof_dir="gs://bucket/run",
+              device_timing_aggregation=(
+                  constants.XprofDeviceTimingAggregation.LOCAL_SLOWEST_PER_STEP
+              ),
+          )
+      )
+      with (
+          mock.patch.dict(os.environ, {"JAX_PLATFORMS": "proxy"}),
+          mock.patch.object(jax, "local_devices", return_value=proxy_devs),
+          mock.patch.object(jax, "process_index", return_value=0),
+          mock.patch.object(
+              profiler, "load_xprof_trace", return_value=trace, autospec=True
+          ),
+      ):
+        result = bm.executor.get_xprof_durations("gs://bucket/run")
+      self.assertEqual(result.durations, [3.5])
+      self.assertEqual(
+          set(result.per_local_device_durations.keys()),
+          {executor.XprofDevice(0, 0), executor.XprofDevice(0, 1)},
+      )
+
+    with self.subTest("local_slowest_device"):
+      bm = DummyBenchmark(
+          xprof_config=base.XprofConfig(
+              xprof_timing=True,
+              xprof_dir="gs://bucket/run",
+              device_timing_aggregation=(
+                  constants.XprofDeviceTimingAggregation.LOCAL_SLOWEST_DEVICE
+              ),
+          )
+      )
+      with (
+          mock.patch.dict(os.environ, {"JAX_PLATFORMS": "proxy"}),
+          mock.patch.object(jax, "local_devices", return_value=proxy_devs),
+          mock.patch.object(jax, "process_index", return_value=0),
+          mock.patch.object(
+              profiler, "load_xprof_trace", return_value=trace, autospec=True
+          ),
+      ):
+        result = bm.executor.get_xprof_durations("gs://bucket/run")
+      self.assertEqual(result.durations, [3.5])
+      self.assertEqual(result.measured_device, executor.XprofDevice(0, 1))
+
+    with self.subTest("untraced_remote_measured_device_does_not_clone_device0"):
+      bm = DummyBenchmark(
+          xprof_config=base.XprofConfig(
+              xprof_timing=True, xprof_dir="gs://bucket/run"
+          )
+      )
+      with (
+          mock.patch.dict(os.environ, {"JAX_PLATFORMS": "proxy"}),
+          mock.patch.object(jax, "local_devices", return_value=proxy_devs),
+          mock.patch.object(jax, "process_index", return_value=0),
+          mock.patch.object(
+              bm, "get_device_to_measure", return_value=proxy_devs[3]
+          ),
+          mock.patch.object(
+              profiler, "load_xprof_trace", return_value=trace, autospec=True
+          ),
+      ):
+        result = bm.executor.get_xprof_durations("gs://bucket/run")
+      self.assertEmpty(result.durations)
+
+  def _make_worker_trace(
+      self, durs_by_dev_ms: dict[int, list[float]]
+  ) -> profiler.XprofTrace:
+    """Builds a synthetic worker `XprofTrace` with the given per-device durations."""
+    timing_events_by_pid: dict[int, list[dict[str, Any]]] = {}
+    step_spans_by_pid: dict[int, list[tuple[float, float]]] = {}
+    process_pids: dict[str, int] = {}
+    for idx, (dev_id, durs) in enumerate(sorted(durs_by_dev_ms.items()), 1):
+      process_pids[f"/device:TPU:{dev_id}"] = idx
+      timing_events_by_pid[idx] = []
+      step_spans_by_pid[idx] = []
+      for step_i, dur_ms in enumerate(durs):
+        start_us = (step_i + 1) * 10_000.0
+        dur_us = dur_ms * 1000.0
+        step_spans_by_pid[idx].append(
+            (start_us - 500.0, start_us + dur_us + 500.0)
+        )
+        timing_events_by_pid[idx].append({
+            "pid": idx,
+            "ts": start_us,
+            "dur": dur_us,
+            "args": {
+                "device_offset_ps": int(start_us * 1_000_000),
+                "device_duration_ps": int(dur_us * 1_000_000),
+            },
+        })
+    return profiler.XprofTrace(
+        timing_events_by_pid=timing_events_by_pid,
+        step_spans_by_pid=step_spans_by_pid,
+        process_pids=process_pids,
+        fallback_pid=1,
+    )
+
+  def test_pathways_global_slowest_passes_max_num_hosts_and_aggregates_workers(
+      self,
+  ):
+    """Verifies GLOBAL_SLOWEST_PER_STEP requests all hosts and aggregates every worker."""
+    recorded_kwargs: list[dict[str, Any]] = []
+
+    def fake_trace(
+        log_dir,
+        *,
+        create_perfetto_link: bool = False,
+        profiler_options: Any = None,
+        max_num_hosts: int = 1,
+    ):
+      del log_dir
+      recorded_kwargs.append({
+          "create_perfetto_link": create_perfetto_link,
+          "profiler_options": profiler_options,
+          "max_num_hosts": max_num_hosts,
+      })
+      return contextlib.nullcontext()
+
+    # 4 devices across 2 worker hosts (logical_task_id 0 and 1).
+    proxy_devs = [
+        mock.MagicMock(
+            id=i,
+            process_index=0,
+            local_hardware_id=None,
+            slice_index=0,
+            logical_task_id=i // 2,
+        )
+        for i in range(4)
+    ]
+    bm = DummyBenchmark(
+        config=base.BaseBenchmarkParams(warmup_tries=0, num_runs=2),
+        xprof_config=base.XprofConfig(
+            xprof_timing=True,
+            xprof_dir="gs://bucket/run",
+            device_timing_aggregation=(
+                constants.XprofDeviceTimingAggregation.GLOBAL_SLOWEST_PER_STEP
+            ),
+        ),
+    )
+
+    with (
+        mock.patch.dict(os.environ, {"JAX_PLATFORMS": "proxy"}),
+        mock.patch.object(jax, "local_devices", return_value=proxy_devs),
+        mock.patch.object(jax, "process_index", return_value=0),
+        mock.patch.object(jax.profiler, "trace", fake_trace),
+        mock.patch.object(executor.time, "sleep"),
+    ):
+      bm.executor.execute(bm.generate_inputs(), "gs://bucket/run")
+    self.assertLen(recorded_kwargs, 1)
+    self.assertEqual(recorded_kwargs[0]["max_num_hosts"], 2)
+
+    # Without logical_task_id, max_num_hosts falls back to len(devices) == 4.
+    recorded_kwargs.clear()
+    no_task_id_devs = [
+        types.SimpleNamespace(id=i, process_index=0, local_hardware_id=None)
+        for i in range(4)
+    ]
+    with (
+        mock.patch.dict(os.environ, {"JAX_PLATFORMS": "proxy"}),
+        mock.patch.object(jax, "local_devices", return_value=no_task_id_devs),
+        mock.patch.object(jax, "process_index", return_value=0),
+        mock.patch.object(jax.profiler, "trace", fake_trace),
+        mock.patch.object(executor.time, "sleep"),
+    ):
+      bm.executor.execute(bm.generate_inputs(), "gs://bucket/run")
+    self.assertEqual(recorded_kwargs[0]["max_num_hosts"], 4)
+
+    # Aggregate across both workers: host 0 has [1.0, 4.0] / [2.0, 3.0],
+    # host 1 has [5.0, 2.0] / [1.5, 6.0] -> global max is [5.0, 6.0].
+    worker_0_trace = self._make_worker_trace({0: [1.0, 4.0], 1: [2.0, 3.0]})
+    worker_1_trace = self._make_worker_trace({0: [5.0, 2.0], 1: [1.5, 6.0]})
+    with (
+        mock.patch.dict(os.environ, {"JAX_PLATFORMS": "proxy"}),
+        mock.patch.object(jax, "local_devices", return_value=proxy_devs),
+        mock.patch.object(jax, "process_index", return_value=0),
+        mock.patch.object(
+            profiler,
+            "load_all_pathways_xprof_traces",
+            return_value=[worker_0_trace, worker_1_trace],
+            autospec=True,
+        ) as mock_load_all,
+    ):
+      result = bm.executor.get_xprof_durations("gs://bucket/run")
+
+    mock_load_all.assert_called_once_with(
+        "gs://bucket/run",
+        is_xprof_op_fn=bm.match_xprof_op_fallback,
+        expected_devices=4,
+        expected_hosts=2,
+    )
+    self.assertEqual(result.durations, [5.0, 6.0])
+    self.assertEqual(
+        set(result.per_local_device_durations.keys()),
+        {
+            executor.XprofDevice(0, 0),
+            executor.XprofDevice(0, 1),
+            executor.XprofDevice(1, 0),
+            executor.XprofDevice(1, 1),
+        },
+    )
+
+  def test_pathways_global_slowest_rejects_incomplete_coverage_and_mismatched_steps(
+      self,
+  ):
+    """Verifies GLOBAL_SLOWEST_PER_STEP never silently emits partial-host max."""
+    proxy_devs = [
+        types.SimpleNamespace(id=i, process_index=0, local_hardware_id=None)
+        for i in range(4)
+    ]
+    bm = DummyBenchmark(
+        xprof_config=base.XprofConfig(
+            xprof_timing=True,
+            xprof_dir="gs://bucket/run",
+            device_timing_aggregation=(
+                constants.XprofDeviceTimingAggregation.GLOBAL_SLOWEST_PER_STEP
+            ),
+        )
+    )
+    worker_0_trace = self._make_worker_trace({0: [1.0, 2.0], 1: [1.5, 2.5]})
+
+    with self.subTest("incomplete_worker_coverage_returns_empty"):
+      with (
+          mock.patch.dict(os.environ, {"JAX_PLATFORMS": "proxy"}),
+          mock.patch.object(jax, "local_devices", return_value=proxy_devs),
+          mock.patch.object(jax, "process_index", return_value=0),
+          mock.patch.object(
+              profiler,
+              "load_all_pathways_xprof_traces",
+              return_value=[worker_0_trace],
+              autospec=True,
+          ),
+      ):
+        result = bm.executor.get_xprof_durations("gs://bucket/run")
+      self.assertEmpty(result.durations)
+
+    with self.subTest("unequal_step_counts_across_workers_raises"):
+      worker_1_short = self._make_worker_trace({0: [3.0], 1: [3.5]})
+      with (
+          mock.patch.dict(os.environ, {"JAX_PLATFORMS": "proxy"}),
+          mock.patch.object(jax, "local_devices", return_value=proxy_devs),
+          mock.patch.object(jax, "process_index", return_value=0),
+          mock.patch.object(
+              profiler,
+              "load_all_pathways_xprof_traces",
+              return_value=[worker_0_trace, worker_1_short],
+              autospec=True,
+          ),
+      ):
+        with self.assertRaisesRegex(ValueError, "Unequal XProf step counts"):
+          bm.executor.get_xprof_durations("gs://bucket/run")
+
+    with self.subTest("single_worker_missing_remote_subset_fails_closed"):
+      with (
+          mock.patch.dict(os.environ, {"JAX_PLATFORMS": "proxy"}),
+          mock.patch.object(jax, "local_devices", return_value=proxy_devs),
+          mock.patch.object(jax, "process_index", return_value=0),
+          mock.patch.object(
+              bm, "get_devices_to_measure", return_value=proxy_devs[2:]
+          ),
+          mock.patch.object(
+              profiler,
+              "load_all_pathways_xprof_traces",
+              return_value=[worker_0_trace],
+              autospec=True,
+          ),
+      ):
+        result = bm.executor.get_xprof_durations("gs://bucket/run")
+      self.assertEmpty(result.durations)
+
+    with self.subTest("multihost_device_subset_fails_closed"):
+      worker_1_trace = self._make_worker_trace({0: [3.0, 4.0], 1: [3.5, 4.5]})
+      with (
+          mock.patch.dict(os.environ, {"JAX_PLATFORMS": "proxy"}),
+          mock.patch.object(jax, "local_devices", return_value=proxy_devs),
+          mock.patch.object(jax, "process_index", return_value=0),
+          mock.patch.object(
+              bm, "get_devices_to_measure", return_value=proxy_devs[:2]
+          ),
+          mock.patch.object(
+              profiler,
+              "load_all_pathways_xprof_traces",
+              return_value=[worker_0_trace, worker_1_trace],
+              autospec=True,
+          ),
+      ):
+        result = bm.executor.get_xprof_durations("gs://bucket/run")
+      self.assertEmpty(result.durations)
+
+  def test_pathways_repeated_local_hardware_id_does_not_alias_host0(self):
+    """Verifies repeated per-host local_hardware_id values never alias host 0."""
+    proxy_devs = [
+        types.SimpleNamespace(id=i, process_index=0, local_hardware_id=i % 2)
+        for i in range(4)
+    ]
+    worker_0_trace = self._make_worker_trace({0: [2.0], 1: [3.5]})
+    bm = DummyBenchmark(
+        xprof_config=base.XprofConfig(
+            xprof_timing=True,
+            xprof_dir="gs://bucket/run",
+            device_timing_aggregation=(
+                constants.XprofDeviceTimingAggregation.LOCAL_SLOWEST_PER_STEP
+            ),
+        )
+    )
+    with (
+        mock.patch.dict(os.environ, {"JAX_PLATFORMS": "proxy"}),
+        mock.patch.object(jax, "local_devices", return_value=proxy_devs),
+        mock.patch.object(jax, "process_index", return_value=0),
+        mock.patch.object(
+            profiler,
+            "load_xprof_trace",
+            return_value=worker_0_trace,
+            autospec=True,
+        ),
+    ):
+      result = bm.executor.get_xprof_durations("gs://bucket/run")
+
+    self.assertEqual(result.durations, [3.5])
+    self.assertEqual(
+        set(result.per_local_device_durations.keys()),
+        {executor.XprofDevice(0, 0), executor.XprofDevice(0, 1)},
+    )
+
+  def test_windowed_executor_waits_for_pathways_tracers_only_when_traced(self):
+    """Verifies WindowedRunExecutor._run_window sleeps only on traced windows."""
+    bm = SoakingDummyBenchmark(
+        config=SoakingDummyParams(
+            warmup_tries=0, min_duration_s=0.01, samples_per_run=1
+        ),
+        xprof_config=base.XprofConfig(
+            xprof_timing=True, xprof_dir="gs://bucket/run"
+        ),
+    )
+    inputs = bm.generate_inputs()
+    with (
+        mock.patch.dict(os.environ, {"JAX_PLATFORMS": "proxy"}),
+        mock.patch.object(
+            jax.profiler, "trace", return_value=contextlib.nullcontext()
+        ),
+        mock.patch.object(executor.time, "sleep") as mock_sleep,
+    ):
+      bm.executor._run_window(  # pylint: disable=protected-access
+          inputs, window_index=0, trace_dir=None
+      )
+      mock_sleep.assert_not_called()
+      bm.executor._run_window(  # pylint: disable=protected-access
+          inputs, window_index=1, trace_dir="gs://bucket/run/pre"
+      )
+      mock_sleep.assert_called_once_with(pathways.TRACE_STARTUP_DELAY_S)
 
 
 if __name__ == "__main__":

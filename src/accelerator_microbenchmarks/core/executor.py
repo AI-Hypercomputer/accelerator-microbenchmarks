@@ -5,6 +5,7 @@ from collections.abc import Callable, Sequence
 import contextlib
 import dataclasses
 import enum
+import inspect
 import os
 import time
 import traceback
@@ -12,6 +13,7 @@ from typing import Any, Optional
 
 from accelerator_microbenchmarks.core import config as config_module
 from accelerator_microbenchmarks.core import constants
+from accelerator_microbenchmarks.core import pathways
 from accelerator_microbenchmarks.core import profiler
 from accelerator_microbenchmarks.core import throttle_profiler
 import jax
@@ -128,6 +130,57 @@ class _XprofParseStatus(enum.IntEnum):
   UNEQUAL_LOCAL_COUNTS = 2
 
 
+def _trace_device_id(device: jax.Device) -> Optional[int]:
+  """Returns the `<id>` of the `/device:TPU:<id>` trace plane of `device`.
+
+  Under McJAX, `local_hardware_id` identifies the device within the host's
+  trace. Under Pathways (`JAX_PLATFORMS=proxy`), all worker devices share
+  `process_index == 0` and typically report `local_hardware_id is None`, so use
+  the globally unique `device.id` to avoid aliasing repeated per-host
+  `local_hardware_id` values (`0..K-1`) across workers.
+
+  Args:
+    device: JAX device whose trace plane ID should be resolved.
+
+  Returns:
+    The integer trace plane ID, or None if `device` has no `local_hardware_id`
+    and Pathways is not active.
+  """
+  if pathways.is_active():
+    return device.id
+  return device.local_hardware_id
+
+
+def _pathways_expected_hosts(devices: Sequence[jax.Device]) -> int | None:
+  """Returns distinct `(slice_index, logical_task_id)` count if exposed on all devices."""
+  if not devices:
+    return None
+  host_keys: set[tuple[int, int]] = set()
+  for dev in devices:
+    logical_task_id = getattr(dev, "logical_task_id", None)
+    if not isinstance(logical_task_id, int) or isinstance(
+        logical_task_id, bool
+    ):
+      return None
+    raw_slice = getattr(dev, "slice_index", 0)
+    slice_index = (
+        raw_slice
+        if isinstance(raw_slice, int) and not isinstance(raw_slice, bool)
+        else 0
+    )
+    host_keys.add((slice_index, logical_task_id))
+  return len(host_keys)
+
+
+def _trace_accepts_max_num_hosts() -> bool:
+  """Returns whether `jax.profiler.trace` accepts a `max_num_hosts` kwarg."""
+  try:
+    params = inspect.signature(jax.profiler.trace).parameters
+  except (TypeError, ValueError):
+    return False
+  return "max_num_hosts" in params
+
+
 class BaseRunExecutor:
   """Standard execution strategy for JAX microbenchmarks."""
 
@@ -159,10 +212,24 @@ class BaseRunExecutor:
 
   def _get_trace_kwargs(self) -> dict[str, Any]:
     """Returns `jax.profiler.trace` kwargs wrapping `_get_profiler_options()`."""
-    return {
+    kwargs: dict[str, Any] = {
         "create_perfetto_link": False,
         "profiler_options": self._get_profiler_options(),
     }
+    if (
+        pathways.is_active()
+        and self.benchmark.get_xprof_device_timing_aggregation()
+        == constants.XprofDeviceTimingAggregation.GLOBAL_SLOWEST_PER_STEP
+        and _trace_accepts_max_num_hosts()
+    ):
+      raw_devices = self.benchmark.get_devices_to_measure()
+      expected_hosts = _pathways_expected_hosts(raw_devices)
+      kwargs["max_num_hosts"] = (
+          expected_hosts
+          if expected_hosts is not None
+          else max(1, len(raw_devices))
+      )
+    return kwargs
 
   def execute(
       self,
@@ -182,6 +249,14 @@ class BaseRunExecutor:
     loop_start = time.perf_counter()
 
     with ctx:
+      if (
+          is_traced
+          and pathways.is_active()
+          and pathways.TRACE_STARTUP_DELAY_S > 0
+      ):
+        # Pathways enables worker device tracers asynchronously.
+        time.sleep(pathways.TRACE_STARTUP_DELAY_S)
+        loop_start = time.perf_counter()
       while actual_runs < self.config.num_runs or (
           time.perf_counter() - loop_start < self.config.min_duration_s
       ):
@@ -228,6 +303,15 @@ class BaseRunExecutor:
     """
     if trace is None:
       return []
+    if (
+        local_device_id is not None
+        and pathways.is_active()
+        and f"/device:TPU:{local_device_id}" not in trace.process_pids
+    ):
+      # On multi-host Pathways slices, only the worker hosting device 0 is
+      # profiled. Return [] for untraced remote devices instead of letting
+      # `_get_target_pid` fall back to `/host:CPU` or `fallback_pid`.
+      return []
     return trace.device_step_durations_ms(local_device_id=local_device_id)
 
   def _local_device_durations(
@@ -236,6 +320,12 @@ class BaseRunExecutor:
       devices: Sequence[XprofDevice],
   ) -> dict[XprofDevice, list[float]]:
     """Returns per-step durations of each device in `devices`."""
+    if trace is not None and pathways.is_active():
+      devices = [
+          d
+          for d in devices
+          if f"/device:TPU:{d.local_hardware_id}" in trace.process_pids
+      ]
     per_device: dict[XprofDevice, list[float]] = {}
     for device in devices:
       try:
@@ -267,9 +357,10 @@ class BaseRunExecutor:
     process_index = jax.process_index()
     devices: list[XprofDevice] = []
     for dev in raw_devices:
-      if dev.local_hardware_id is None:
+      device_id = _trace_device_id(dev)
+      if device_id is None:
         raise ValueError(f"Device {dev} has no local_hardware_id.")
-      devices.append(XprofDevice(process_index, dev.local_hardware_id))
+      devices.append(XprofDevice(process_index, device_id))
     return devices
 
   @staticmethod
@@ -329,6 +420,141 @@ class BaseRunExecutor:
 
     return _XprofParseStatus.OK, device_slices
 
+  def _parse_pathways_multihost_durations(
+      self,
+      trace_dir: str,
+      agg_fn: Callable[..., Any] = np.max,
+  ) -> XprofParseResult:
+    """Aggregates `global_slowest_per_step` across all Pathways worker traces.
+
+    Each Pathways worker writes its own `server-<host>.<n>.<m>.xplane.pb`
+    containing local `/device:TPU:0..K-1` planes. To avoid silently emitting a
+    single-host max as `global_slowest_per_step`, this loads every worker trace
+    and requires full device/host coverage (matching McJAX's all-hosts-or-empty
+    invariant) and equal step counts across all traced devices.
+
+    Args:
+      trace_dir: Directory containing Pathways worker `.xplane.pb` traces.
+      agg_fn: Reduction operator accepting `(array, axis=0)`.
+
+    Returns:
+      Aggregated per-step durations across all traced workers and devices, or
+      empty durations when coverage is incomplete or parsing fails.
+
+    Raises:
+      ValueError: If step counts differ across devices or workers.
+    """
+    if not trace_dir:
+      return _make_parse_result(durations=[])
+
+    raw_devices = self.benchmark.get_devices_to_measure()
+    devices = self._xprof_devices_to_measure()
+    expected_hosts = _pathways_expected_hosts(raw_devices)
+    try:
+      worker_traces = profiler.load_all_pathways_xprof_traces(
+          trace_dir,
+          is_xprof_op_fn=self.benchmark.match_xprof_op_fallback,
+          expected_devices=len(devices),
+          expected_hosts=expected_hosts,
+      )
+    except Exception:  # pylint: disable=broad-exception-caught
+      print(
+          "Warning: Pathways XProf trace loading failed:\n"
+          f"{traceback.format_exc()}"
+      )
+      return _make_parse_result(durations=[])
+
+    if not worker_traces:
+      return _make_parse_result(durations=[])
+
+    if expected_hosts is not None and len(worker_traces) < expected_hosts:
+      print(
+          "Warning: Incomplete Pathways XProf host coverage for"
+          f" global_slowest_per_step: found {len(worker_traces)}/"
+          f"{expected_hosts} worker trace(s); returning empty XProf timings."
+      )
+      return _make_parse_result(durations=[])
+
+    all_device_slices: dict[XprofDevice, list[float]] = {}
+    if len(worker_traces) == 1:
+      missing = [
+          d
+          for d in devices
+          if f"/device:TPU:{d.local_hardware_id}" not in worker_traces[
+              0
+          ].process_pids
+      ]
+      if missing:
+        print(
+            "Warning: Incomplete Pathways XProf device coverage for"
+            f" global_slowest_per_step: {len(missing)}/{len(devices)}"
+            " device(s) missing from single worker trace; returning empty"
+            " XProf timings."
+        )
+        return _make_parse_result(durations=[])
+      try:
+        for d in devices:
+          all_device_slices[d] = self._durations_for_device(
+              worker_traces[0], d.local_hardware_id
+          )
+      except ValueError:
+        raise
+      except Exception:  # pylint: disable=broad-exception-caught
+        print(
+            f"Warning: Pathways XProf parsing failed:\n{traceback.format_exc()}"
+        )
+        return _make_parse_result(durations=[])
+    else:
+      total_local_devices = len(jax.local_devices())
+      if len(devices) < total_local_devices:
+        print(
+            "Warning: Multi-host Pathways global_slowest_per_step does not"
+            f" support device subsets ({len(devices)}/{total_local_devices}"
+            " devices); returning empty XProf timings."
+        )
+        return _make_parse_result(durations=[])
+      try:
+        for worker_idx, trace in enumerate(worker_traces):
+          for local_id in profiler.tpu_device_ids_in_trace(trace):
+            all_device_slices[XprofDevice(worker_idx, local_id)] = (
+                self._durations_for_device(trace, local_id)
+            )
+      except ValueError:
+        raise
+      except Exception:  # pylint: disable=broad-exception-caught
+        print(
+            f"Warning: Pathways XProf parsing failed:\n{traceback.format_exc()}"
+        )
+        return _make_parse_result(durations=[])
+      if len(all_device_slices) != len(devices):
+        print(
+            "Warning: Incomplete Pathways XProf device coverage for"
+            f" global_slowest_per_step: traced {len(all_device_slices)}/"
+            f"{len(devices)} device(s) across {len(worker_traces)} worker"
+            " trace(s); returning empty XProf timings."
+        )
+        return _make_parse_result(durations=[])
+
+    if not all_device_slices or any(
+        not device_slice for device_slice in all_device_slices.values()
+    ):
+      return _make_parse_result(durations=[])
+
+    step_counts = {len(s) for s in all_device_slices.values()}
+    if len(step_counts) > 1:
+      raise ValueError(
+          "Unequal XProf step counts across Pathways devices or workers:"
+          f" step_counts={sorted(step_counts)}"
+      )
+
+    global_agg = agg_fn(
+        np.asarray(list(all_device_slices.values()), dtype=np.float64), axis=0
+    )
+    return _make_parse_result(
+        durations=[float(x) for x in global_agg],
+        per_local_device_durations=all_device_slices,
+    )
+
   def _parse_multihost_durations(
       self,
       trace_dir: str,
@@ -360,6 +586,9 @@ class BaseRunExecutor:
       ValueError: If any host has unequal per-device step counts or if step
         counts differ across hosts.
     """
+    if pathways.is_active():
+      return self._parse_pathways_multihost_durations(trace_dir, agg_fn=agg_fn)
+
     status, device_slices = self._extract_local_device_slices(trace_dir)
     n_steps = (
         len(next(iter(device_slices.values())))
@@ -414,17 +643,14 @@ class BaseRunExecutor:
     # Non-addressable devices report local_hardware_id=None, so the owner
     # broadcasts its ID together with the step count. A missing owner ID is
     # sent as -1 and raised after the broadcast so no host hangs in it.
-    owner_hw_id = (
-        measured_device.local_hardware_id
-        if is_owner and measured_device.local_hardware_id is not None
-        else -1
-    )
+    owner_trace_id = _trace_device_id(measured_device) if is_owner else None
+    owner_hw_id = owner_trace_id if owner_trace_id is not None else -1
     local_durations: list[float] = []
     if is_owner:
       if owner_hw_id >= 0 and trace_dir:
         try:
           local_durations = self._durations_for_device(
-              self._load_trace(trace_dir), measured_device.local_hardware_id
+              self._load_trace(trace_dir), owner_hw_id
           )
         except Exception as e:  # pylint: disable=broad-exception-caught
           print(f"Error parsing local XProf trace: {e}")
@@ -559,9 +785,12 @@ class BaseRunExecutor:
 
     # Without `requires_multihost_sync`, the measured device is local.
     measured_device = self.benchmark.get_device_to_measure()
+    measured_id = _trace_device_id(measured_device)
+    if measured_id is None:
+      raise ValueError(f"Device {measured_device} has no local_hardware_id.")
     return self._parse_single_device(
         trace,
-        XprofDevice(jax.process_index(), measured_device.local_hardware_id),
+        XprofDevice(jax.process_index(), measured_id),
     )
 
   def _parse_single_device(
@@ -592,10 +821,21 @@ class BaseRunExecutor:
       )
     durations = self._durations_for_device(trace, measured.local_hardware_id)
     per_device: dict[XprofDevice, list[float]] = {}
+    is_pathways = pathways.is_active()
     for device in devices:
       if device == measured:
         per_device[device] = durations
         continue
+      if (
+          is_pathways
+          and trace is not None
+          and f"/device:TPU:{device.local_hardware_id}"
+          not in trace.process_pids
+      ):
+        # On multi-host Pathways slices, only the worker hosting device 0 is
+        # profiled, so remote workers' devices are absent from the trace. Keep
+        # the headline series for `measured` and leave per-local-device null.
+        return _make_parse_result(durations=durations, measured_device=measured)
       try:
         per_device[device] = self._durations_for_device(
             trace, device.local_hardware_id
@@ -752,6 +992,13 @@ class WindowedRunExecutor(BaseRunExecutor, abc.ABC):
         else contextlib.nullcontext()
     )
     with ctx:
+      if (
+          trace_dir is not None
+          and pathways.is_active()
+          and pathways.TRACE_STARTUP_DELAY_S > 0
+      ):
+        # Pathways enables worker device tracers asynchronously.
+        time.sleep(pathways.TRACE_STARTUP_DELAY_S)
       t0 = time.perf_counter()
       inputs, outputs = self._run_window_ops(
           *inputs, num_ops=run_ops_per_window
