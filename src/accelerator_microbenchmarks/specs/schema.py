@@ -9,6 +9,7 @@ generation, and `core.system` aggregates them into the `HARDWARE_SPECS`
 mapping that the rest of the codebase consumes.
 """
 
+from collections.abc import Sequence
 import dataclasses
 import enum
 
@@ -88,6 +89,22 @@ class WraparoundRule(str, enum.Enum):
   NONE = "none"
   ALL_DIMS_GE_4 = "all_dims_ge_4"
   PER_DIM_GE_16 = "per_dim_ge_16"
+
+  def axis_wraps(self, topology_dims: Sequence[int]) -> tuple[bool, ...]:
+    """Returns which topology axes have wrap-around links under this rule.
+
+    Args:
+      topology_dims: Chip-level extent of the ICI topology on each axis.
+
+    Returns:
+      One flag per axis of `topology_dims`, True if that axis wraps.
+    """
+    if self == WraparoundRule.ALL_DIMS_GE_4:
+      all_wrap = len(topology_dims) >= 3 and all(d >= 4 for d in topology_dims)
+      return (all_wrap,) * len(topology_dims)
+    if self == WraparoundRule.PER_DIM_GE_16:
+      return tuple(d >= 16 for d in topology_dims)
+    return (False,) * len(topology_dims)
 
 
 @dataclasses.dataclass(frozen=True)
