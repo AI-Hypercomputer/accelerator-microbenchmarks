@@ -57,6 +57,22 @@ def _box_coords(dims: Sequence[int]) -> list[tuple[int, ...]]:
   return list(itertools.product(*(range(d) for d in dims)))
 
 
+def _geometry(
+    rank: int,
+    k: int,
+    group_dims: Sequence[int],
+    topology_dims: Sequence[int],
+    rule: system.WraparoundRule,
+) -> collectives.IciReplicaGroupGeometry:
+  return collectives.IciReplicaGroupGeometry.from_chip_coords(
+      rank=rank,
+      devices_per_chip_in_group=k,
+      group_chip_coords=_box_coords(group_dims),
+      topology_dims=topology_dims,
+      wraparound_rule=rule,
+  )
+
+
 def _peak(
     rank: int,
     k: int,
@@ -65,12 +81,19 @@ def _peak(
     rule: system.WraparoundRule,
 ) -> float:
   return collectives.all_to_all_peak_bandwidth_per_chip_gb_s(
-      replica_group_rank=rank,
-      devices_per_chip_in_replica_group=k,
-      replica_group_chip_coords=_box_coords(group_dims),
-      topology_dims=topology_dims,
-      link_bandwidth_per_direction_gb_s=_LINK_BW,
-      wraparound_rule=rule,
+      _geometry(rank, k, group_dims, topology_dims, rule), _LINK_BW
+  )
+
+
+def _link_count_peak(
+    group_dims: Sequence[int],
+    topology_dims: Sequence[int],
+    rule: system.WraparoundRule,
+    k: int = 1,
+) -> float:
+  return collectives.link_count_peak_bandwidth_per_chip_gb_s(
+      _geometry(math.prod(group_dims) * k, k, group_dims, topology_dims, rule),
+      _LINK_BW,
   )
 
 
@@ -1044,6 +1067,103 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
     a2a_bm._get_topology_devices = lambda: topology_devices  # pylint: disable=protected-access
     return a2a_bm
 
+  def _make_ici_benchmark(
+      self,
+      bm_cls: type[collectives.IciCollectiveBenchmark[Any]],
+      replica_group: list[_MockTpuDevice],
+      topology_devices: list[Any],
+      hardware_spec: system.HardwareSpec = system.TPU7X_HARDWARE_SPEC,
+  ) -> collectives.IciCollectiveBenchmark[Any]:
+    """Returns an ICI collective with mocked replica group and topology."""
+    bm = bm_cls(
+        config=bm_cls.Config(matrix_dim=64),
+        hardware_spec=hardware_spec,
+        mesh=self.mock_mesh,
+    )
+    bm._get_first_replica_group_devices = lambda: replica_group  # pylint: disable=protected-access
+    bm._get_topology_devices = lambda: topology_devices  # pylint: disable=protected-access
+    return bm
+
+  @parameterized.named_parameters(
+      ("all_reduce", collectives.AllReduceBenchmark),
+      ("all_gather", collectives.AllGatherBenchmark),
+      ("reduce_scatter", collectives.ReduceScatterBenchmark),
+  )
+  def test_link_count_roofline_mode_is_network_ici(self, bm_cls):
+    self.assertEqual(bm_cls.roofline_mode, constants.RooflineMode.NETWORK_ICI)
+
+  @parameterized.named_parameters(
+      # 2x2x1 mesh: 1 link on each of 2 axes.
+      ("all_reduce_non_parallel_2x2x1", collectives.AllReduceBenchmark,
+       (2, 2, 1), (2, 2, 1), (0, 1), 200.0),
+      ("all_gather_parallel_2x2x1", collectives.AllGatherBenchmark,
+       (2, 2, 1), (2, 2, 1), (0,), 200.0),
+      # 4x4x4 torus: 2 links on each of 3 axes.
+      ("reduce_scatter_non_parallel_4x4x4",
+       collectives.ReduceScatterBenchmark, (4, 4, 4), (4, 4, 4), (0, 1),
+       600.0),
+      ("all_reduce_parallel_4x4x4", collectives.AllReduceBenchmark,
+       (4, 4, 4), (4, 4, 4), (0,), 600.0),
+      # A 4x4 plane of a 4x4x4 cube: 2 wrapped axes.
+      ("all_gather_parallel_4x4_in_4x4x4", collectives.AllGatherBenchmark,
+       (4, 4, 1), (4, 4, 4), (0,), 400.0),
+  )
+  def test_link_count_peak_ici_bandwidth(
+      self, bm_cls, group_topology, topology, group_cores, expected_peak
+  ):
+    """Verify the AG / RS / AR ICI peak from mocked TPU7x devices."""
+    bm = self._make_ici_benchmark(
+        bm_cls,
+        replica_group=_mock_tpu7x_devices(group_topology, cores=group_cores),
+        topology_devices=_mock_tpu7x_devices(topology),
+    )
+    with self.assertNoLogs(level="WARNING"):
+      peak = bm.get_peak_ici_bandwidth_per_chip()
+    self.assertAlmostEqual(peak, expected_peak)
+
+  @parameterized.named_parameters(
+      ("all_reduce", collectives.AllReduceBenchmark),
+      ("all_gather", collectives.AllGatherBenchmark),
+      ("reduce_scatter", collectives.ReduceScatterBenchmark),
+  )
+  def test_link_count_apply_roofline_analysis_emits_ici_efficiency(
+      self, bm_cls
+  ):
+    bm = self._make_ici_benchmark(
+        bm_cls,
+        replica_group=_mock_tpu7x_devices((2, 2, 1)),
+        topology_devices=_mock_tpu7x_devices((2, 2, 1)),
+    )
+    metrics = bm.apply_roofline_analysis({
+        "wall_clock_bandwidth_per_chip_gb_s": 150.0,
+        "xprof_bandwidth_per_chip_gb_s": 180.0,
+    })
+    self.assertAlmostEqual(metrics["peak_ici_bandwidth_per_chip_gb_s"], 200.0)
+    self.assertAlmostEqual(metrics["wall_clock_roofline_efficiency_pct"], 75.0)
+    self.assertAlmostEqual(metrics["xprof_roofline_efficiency_pct"], 90.0)
+
+  @parameterized.named_parameters(
+      ("all_reduce", collectives.AllReduceBenchmark),
+      ("all_gather", collectives.AllGatherBenchmark),
+      ("reduce_scatter", collectives.ReduceScatterBenchmark),
+  )
+  def test_link_count_ici_skipped_for_multi_slice(self, bm_cls):
+    slice_0 = _mock_tpu7x_devices((2, 2, 1), slice_index=0)
+    slice_1 = _mock_tpu7x_devices((2, 2, 1), slice_index=1)
+    bm = self._make_ici_benchmark(
+        bm_cls,
+        replica_group=slice_0 + slice_1,
+        topology_devices=slice_0 + slice_1,
+    )
+    with self.assertLogs(level="WARNING") as logs:
+      self.assertIsNone(bm.get_peak_ici_bandwidth_per_chip())
+    self.assertIn("multi-slice", logs.output[0])
+    metrics = bm.apply_roofline_analysis(
+        {"wall_clock_bandwidth_per_chip_gb_s": 75.0}
+    )
+    self.assertNotIn("peak_ici_bandwidth_per_chip_gb_s", metrics)
+    self.assertNotIn("wall_clock_roofline_efficiency_pct", metrics)
+
   def test_all_to_all_roofline_mode_is_network_ici(self):
     self.assertEqual(
         collectives.AllToAllBenchmark.roofline_mode,
@@ -1346,9 +1466,6 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
         "wall_clock_bandwidth_per_chip_gb_s",
         "xprof_p50_ms",
         "xprof_bandwidth_per_chip_gb_s",
-        "peak_ici_bandwidth_per_chip_gb_s",
-        "wall_clock_roofline_efficiency_pct",
-        "xprof_roofline_efficiency_pct",
     ]
     schema_a2a_cols = [
         col for col, _ in collectives.AllToAllBenchmark.REPORT_SCHEMA
@@ -1373,9 +1490,9 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
     self.assertIn("360.00", table_a2a)
     self.assertIn("0.0520", table_a2a)
     self.assertIn("0.0481", table_a2a)
-    self.assertIn("400.00", table_a2a)
-    self.assertIn("87.53", table_a2a)
-    self.assertIn("90.00", table_a2a)
+    # Roofline columns go to summary.csv / detailed.json only, not stdout.
+    self.assertNotIn("peak_ici_bandwidth_per_chip_gb_s", table_a2a)
+    self.assertNotIn("87.53", table_a2a)
 
   def test_all_reduce_schema_coverage(self):
     """Verify AllReduceBenchmark REPORT_SCHEMA matches output keys."""
@@ -2385,25 +2502,25 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
         (collectives.AllReduceParamsMixin, collectives.DcnCollectivesParams),
     )
 
-  def test_collectives_skips_hbm_roofline_analysis(self):
-    """Verify that collectives skip HBM roofline analysis to avoid miscomparing ICI with HBM."""
-    params = {"matrix_dim": 64, "dtype": "bfloat16"}
-    config = collectives.AllReduceParams(**params)
-    bm = collectives.AllReduceBenchmark(
-        config=config,
-        hardware_spec=system.TPU7X_HARDWARE_SPEC,
-        mesh=self.mock_mesh,
+  def test_collectives_use_ici_not_hbm_roofline_analysis(self):
+    """Verify ICI collectives compare against the ICI peak, never HBM."""
+    bm = self._make_ici_benchmark(
+        collectives.AllReduceBenchmark,
+        replica_group=_mock_tpu7x_devices((2, 2, 1)),
+        topology_devices=_mock_tpu7x_devices((2, 2, 1)),
     )
-    initial_metrics = {
-        "wall_clock_bandwidth_per_chip_gb_s": 95.0,
-        "wall_clock_avg_ms": 1.0,
-    }
-    result_metrics = bm.apply_roofline_analysis(initial_metrics.copy())
-    self.assertEqual(result_metrics, initial_metrics)
-    self.assertEqual(bm.roofline_mode, constants.RooflineMode.NONE)
+    result_metrics = bm.apply_roofline_analysis(
+        {"wall_clock_bandwidth_per_chip_gb_s": 95.0, "wall_clock_avg_ms": 1.0}
+    )
+    self.assertEqual(bm.roofline_mode, constants.RooflineMode.NETWORK_ICI)
+    self.assertAlmostEqual(
+        result_metrics["peak_ici_bandwidth_per_chip_gb_s"], 200.0
+    )
+    self.assertAlmostEqual(
+        result_metrics["wall_clock_roofline_efficiency_pct"], 47.5
+    )
     self.assertNotIn("roofline_tflops_per_device", result_metrics)
     self.assertNotIn("peak_hbm_bandwidth_per_device_gb_s", result_metrics)
-    self.assertNotIn("wall_clock_roofline_efficiency_pct", result_metrics)
     self.assertNotIn("roofline_bound_by", result_metrics)
 
   def test_zero_latency_and_get_total_bytes(self):
@@ -2541,7 +2658,11 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
       (
           "all_gather",
           collectives.AllGatherBenchmark,
-          (collectives.AllGatherOpMixin, collectives.IciCollectiveBenchmark),
+          (
+              collectives.AllGatherOpMixin,
+              collectives.IciLinkCountRooflineMixin,
+              collectives.IciCollectiveBenchmark,
+          ),
           collectives.IciCollectivesParams,
       ),
       (
@@ -2553,13 +2674,20 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
       (
           "reduce_scatter",
           collectives.ReduceScatterBenchmark,
-          (collectives.IciCollectiveBenchmark,),
+          (
+              collectives.IciLinkCountRooflineMixin,
+              collectives.IciCollectiveBenchmark,
+          ),
           collectives.ReduceScatterParams,
       ),
       (
           "all_reduce",
           collectives.AllReduceBenchmark,
-          (collectives.AllReduceOpMixin, collectives.IciCollectiveBenchmark),
+          (
+              collectives.AllReduceOpMixin,
+              collectives.IciLinkCountRooflineMixin,
+              collectives.IciCollectiveBenchmark,
+          ),
           collectives.AllReduceParams,
       ),
       (
@@ -2624,9 +2752,6 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
               "wall_clock_bandwidth_per_chip_gb_s",
               "xprof_p50_ms",
               "xprof_bandwidth_per_chip_gb_s",
-              "peak_ici_bandwidth_per_chip_gb_s",
-              "wall_clock_roofline_efficiency_pct",
-              "xprof_roofline_efficiency_pct",
           ],
       ),
       (
@@ -2939,24 +3064,98 @@ class AllToAllPeakBandwidthTest(parameterized.TestCase):
   def test_duplicate_chip_coords_are_deduplicated(self):
     """Both cores of a chip share coordinates and count as one chip."""
     coords = _box_coords((2, 2, 1))
-    peak = collectives.all_to_all_peak_bandwidth_per_chip_gb_s(
-        replica_group_rank=8,
-        devices_per_chip_in_replica_group=2,
-        replica_group_chip_coords=coords + coords,
+    geometry = collectives.IciReplicaGroupGeometry.from_chip_coords(
+        rank=8,
+        devices_per_chip_in_group=2,
+        group_chip_coords=coords + coords,
         topology_dims=(2, 2, 1),
-        link_bandwidth_per_direction_gb_s=_LINK_BW,
         wraparound_rule=_ALL_DIMS_GE_4,
     )
-    self.assertAlmostEqual(peak, 150.0)
+    self.assertAlmostEqual(
+        collectives.all_to_all_peak_bandwidth_per_chip_gb_s(geometry, _LINK_BW),
+        150.0,
+    )
+
+
+class LinkCountPeakBandwidthTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      # TPU7x: no wrap below 4x4x4, so 1 link per spanned axis.
+      ("tpu7x_2x2x1", (2, 2, 1), (2, 2, 1), _ALL_DIMS_GE_4, 200.0),
+      ("tpu7x_2x2x2", (2, 2, 2), (2, 2, 2), _ALL_DIMS_GE_4, 300.0),
+      ("tpu7x_2x2x4", (2, 2, 4), (2, 2, 4), _ALL_DIMS_GE_4, 300.0),
+      ("tpu7x_2x4x4", (2, 4, 4), (2, 4, 4), _ALL_DIMS_GE_4, 300.0),
+      # Every axis wraps: 2 links per axis.
+      ("tpu7x_4x4x4", (4, 4, 4), (4, 4, 4), _ALL_DIMS_GE_4, 600.0),
+      ("tpu7x_4x4x8", (4, 4, 8), (4, 4, 8), _ALL_DIMS_GE_4, 600.0),
+      # v6e: an axis wraps only when it is 16 long.
+      ("v6e_2x2", (2, 2, 1), (2, 2, 1), _PER_DIM_GE_16, 200.0),
+      ("v6e_2x4", (2, 4, 1), (2, 4, 1), _PER_DIM_GE_16, 200.0),
+      ("v6e_8x8", (8, 8, 1), (8, 8, 1), _PER_DIM_GE_16, 200.0),
+      ("v6e_8x16", (8, 16, 1), (8, 16, 1), _PER_DIM_GE_16, 300.0),
+      ("v6e_16x16", (16, 16, 1), (16, 16, 1), _PER_DIM_GE_16, 400.0),
+      # Replica group spans a subset of the topology: a wrap-around link only
+      # counts on an axis the group spans fully.
+      ("tpu7x_4x4_in_4x4x4", (4, 4, 1), (4, 4, 4), _ALL_DIMS_GE_4, 400.0),
+      ("tpu7x_4x1x1_in_4x4x4", (4, 1, 1), (4, 4, 4), _ALL_DIMS_GE_4, 200.0),
+      ("tpu7x_2x4x4_in_4x4x4", (2, 4, 4), (4, 4, 4), _ALL_DIMS_GE_4, 500.0),
+      ("no_wrap_4x4x4", (4, 4, 4), (4, 4, 4), _NO_WRAP, 300.0),
+  )
+  def test_peak_bandwidth(self, group_dims, topology_dims, rule, expected):
+    self.assertAlmostEqual(
+        _link_count_peak(group_dims, topology_dims, rule), expected
+    )
+
+  @parameterized.parameters(
+      ((2, 2, 1),), ((2, 4, 4),), ((4, 4, 4),), ((4, 4, 8),)
+  )
+  def test_parallel_and_non_parallel_peaks_match(self, dims):
+    """Each chip counts once in the measured bytes, so k does not matter."""
+    self.assertAlmostEqual(
+        _link_count_peak(dims, dims, _ALL_DIMS_GE_4, k=1),
+        _link_count_peak(dims, dims, _ALL_DIMS_GE_4, k=2),
+    )
+
+
+class IciReplicaGroupGeometryTest(parameterized.TestCase):
+
+  def test_fields(self):
+    geometry = _geometry(32, 1, (2, 4, 4), (4, 4, 4), _ALL_DIMS_GE_4)
+    self.assertEqual(geometry.group_dims, (2, 4, 4))
+    self.assertEqual(geometry.topology_dims, (4, 4, 4))
+    self.assertEqual(geometry.topology_wraps, (True, True, True))
+    self.assertEqual(geometry.participating_ranks, 31)
+
+  def test_group_wraps_only_on_fully_spanned_wrapped_axes(self):
+    geometry = _geometry(32, 1, (2, 4, 4), (4, 4, 4), _ALL_DIMS_GE_4)
+    self.assertEqual(
+        [geometry.group_wraps(axis) for axis in range(3)],
+        [False, True, True],
+    )
+
+  @parameterized.named_parameters(
+      ("tpu7x_2x2x1", (2, 2, 1), (2, 2, 1), _ALL_DIMS_GE_4, 2, 2),
+      ("tpu7x_4x4x4", (4, 4, 4), (4, 4, 4), _ALL_DIMS_GE_4, 6, 32),
+      ("tpu7x_2x4x4_in_4x4x4", (2, 4, 4), (4, 4, 4), _ALL_DIMS_GE_4, 5, 16),
+      ("v6e_8x16", (8, 16, 1), (8, 16, 1), _PER_DIM_GE_16, 3, 16),
+      ("v6e_16x16", (16, 16, 1), (16, 16, 1), _PER_DIM_GE_16, 4, 32),
+  )
+  def test_link_counts(
+      self, group_dims, topology_dims, rule, link_count, bisection_link_count
+  ):
+    geometry = _geometry(
+        math.prod(group_dims), 1, group_dims, topology_dims, rule
+    )
+    self.assertEqual(geometry.link_count(), link_count)
+    self.assertEqual(geometry.bisection_link_count(), bisection_link_count)
 
   def test_single_chip_raises(self):
     with self.assertRaisesRegex(ValueError, "single chip"):
-      collectives.all_to_all_peak_bandwidth_per_chip_gb_s(
-          replica_group_rank=2,
-          devices_per_chip_in_replica_group=2,
-          replica_group_chip_coords=[(0, 0, 0), (0, 0, 0)],
+      collectives.IciReplicaGroupGeometry.from_chip_coords(
+          rank=2,
+          devices_per_chip_in_group=2,
+          group_chip_coords=[(0, 0, 0), (0, 0, 0)],
           topology_dims=(2, 2, 1),
-          link_bandwidth_per_direction_gb_s=_LINK_BW,
           wraparound_rule=_ALL_DIMS_GE_4,
       )
 
@@ -2964,23 +3163,21 @@ class AllToAllPeakBandwidthTest(parameterized.TestCase):
     with self.assertRaisesRegex(
         ValueError, "2 chips do not form a contiguous 3x1x1 box"
     ):
-      collectives.all_to_all_peak_bandwidth_per_chip_gb_s(
-          replica_group_rank=2,
-          devices_per_chip_in_replica_group=1,
-          replica_group_chip_coords=[(0, 0, 0), (2, 0, 0)],
+      collectives.IciReplicaGroupGeometry.from_chip_coords(
+          rank=2,
+          devices_per_chip_in_group=1,
+          group_chip_coords=[(0, 0, 0), (2, 0, 0)],
           topology_dims=(4, 2, 1),
-          link_bandwidth_per_direction_gb_s=_LINK_BW,
           wraparound_rule=_ALL_DIMS_GE_4,
       )
 
   def test_empty_replica_group_raises(self):
     with self.assertRaisesRegex(ValueError, "no chip coordinates"):
-      collectives.all_to_all_peak_bandwidth_per_chip_gb_s(
-          replica_group_rank=0,
-          devices_per_chip_in_replica_group=1,
-          replica_group_chip_coords=[],
+      collectives.IciReplicaGroupGeometry.from_chip_coords(
+          rank=0,
+          devices_per_chip_in_group=1,
+          group_chip_coords=[],
           topology_dims=(2, 2, 1),
-          link_bandwidth_per_direction_gb_s=_LINK_BW,
           wraparound_rule=_ALL_DIMS_GE_4,
       )
 
@@ -2989,15 +3186,13 @@ class AllToAllPeakBandwidthTest(parameterized.TestCase):
     with self.assertRaisesRegex(
         ValueError, "5 devices, not 4 chips x 2 devices per chip"
     ):
-      collectives.all_to_all_peak_bandwidth_per_chip_gb_s(
-          replica_group_rank=5,
-          devices_per_chip_in_replica_group=2,
-          replica_group_chip_coords=[(0, 0, 0)] + _box_coords((2, 2, 1)),
+      collectives.IciReplicaGroupGeometry.from_chip_coords(
+          rank=5,
+          devices_per_chip_in_group=2,
+          group_chip_coords=[(0, 0, 0)] + _box_coords((2, 2, 1)),
           topology_dims=(2, 2, 1),
-          link_bandwidth_per_direction_gb_s=_LINK_BW,
           wraparound_rule=_ALL_DIMS_GE_4,
       )
-
 
 if __name__ == "__main__":
   absltest.main()
