@@ -260,7 +260,7 @@ class BaseGemmBenchmark(base.BaseBenchmark[TGemmConfig]):
         static_argnums=(1, 2),
         out_shardings=self._replicated_sharding(),
     )
-    return generate(np.asarray(key), shape, dtype)
+    return generate(np.asarray(key), shape, dtype)  # pyrefly: ignore[bad-argument-type]
 
 
 @registry.benchmark_registry.register("gemm", aliases=["gemm_generalized"])
