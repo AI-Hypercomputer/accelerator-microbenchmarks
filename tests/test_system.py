@@ -2,8 +2,10 @@
 
 import os
 import pkgutil
+from typing import Any, cast
 
 from absl.testing import absltest
+from absl.testing import parameterized
 from accelerator_microbenchmarks.core import system
 from accelerator_microbenchmarks.specs import schema
 
@@ -250,6 +252,42 @@ class SystemTest(absltest.TestCase):
         hbm=system.HbmSpec(peak_bandwidth_gb_s=100.0),
     )
     self.assertEqual(hw_spec_zero_dev.peak_hbm_bandwidth_per_device, 0.0)
+
+
+class WraparoundRuleTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      # TPU7x: every axis wraps iff all three dims are >= 4.
+      ("all_dims_ge_4_2x2x1", schema.WraparoundRule.ALL_DIMS_GE_4, (2, 2, 1),
+       (False, False, False)),
+      ("all_dims_ge_4_2x4x4", schema.WraparoundRule.ALL_DIMS_GE_4, (2, 4, 4),
+       (False, False, False)),
+      ("all_dims_ge_4_4x4x4", schema.WraparoundRule.ALL_DIMS_GE_4, (4, 4, 4),
+       (True, True, True)),
+      ("all_dims_ge_4_4x4x8", schema.WraparoundRule.ALL_DIMS_GE_4, (4, 4, 8),
+       (True, True, True)),
+      ("all_dims_ge_4_2d", schema.WraparoundRule.ALL_DIMS_GE_4, (4, 4),
+       (False, False)),
+      # v6e: an axis wraps iff it is >= 16 long.
+      ("per_dim_ge_16_4x4", schema.WraparoundRule.PER_DIM_GE_16, (4, 4, 1),
+       (False, False, False)),
+      ("per_dim_ge_16_8x16", schema.WraparoundRule.PER_DIM_GE_16, (8, 16, 1),
+       (False, True, False)),
+      ("per_dim_ge_16_16x16", schema.WraparoundRule.PER_DIM_GE_16,
+       (16, 16, 1), (True, True, False)),
+      ("none_4x4x4", schema.WraparoundRule.NONE, (4, 4, 4),
+       (False, False, False)),
+  )
+  def test_axis_wraps(self, rule, topology_dims, expected):
+    self.assertEqual(rule.axis_wraps(topology_dims), expected)
+
+  def test_axis_wraps_handles_every_member(self):
+    for rule in schema.WraparoundRule:
+      self.assertLen(rule.axis_wraps((4, 4, 4)), 3)
+
+  def test_axis_wraps_unhandled_rule_raises(self):
+    with self.assertRaisesRegex(ValueError, "Unhandled WraparoundRule"):
+      schema.WraparoundRule.axis_wraps(cast(Any, "unknown"), (4, 4, 4))
 
 
 if __name__ == "__main__":
