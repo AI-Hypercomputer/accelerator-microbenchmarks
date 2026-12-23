@@ -5,8 +5,6 @@ All notable user-facing changes to TPUMS, newest first. Versions follow
 
 ## [Unreleased]
 
-## [2.0.0] - 2026-12-22
-
 First release of the redesigned TPUMS. It replaces the v1 scripts, kept at tag
 `v1.1-legacy` and branch `main_legacy`. Configs, CLI, and output columns are not
 compatible with v1.
