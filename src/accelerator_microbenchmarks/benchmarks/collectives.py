@@ -23,7 +23,6 @@ from jax.interpreters import mlir
 import jax.numpy as jnp
 import numpy as np
 
-_BASE_N = 8
 _BASE_K = 128
 
 
@@ -334,8 +333,8 @@ class CollectivesParams(base.SingleDtypeBenchmarkParams):
           "min": 1,
           "help": (
               "Leading dimension of the replicated per-device input"
-              " (matrix_dim, 8, 128). Ops that split it across the replica"
-              " group floor it to a multiple of the group size."
+              " (matrix_dim, sublane_count, 128). Ops that split it across the"
+              " replica group floor it to a multiple of the group size."
           ),
       },
   )
@@ -427,7 +426,7 @@ class BaseCollectiveBenchmark(
 
   Holds the logic shared by every collective: the setup lifecycle, input
   generation, run_op and replica-group slicing of the mesh. Every collective
-  runs on a replicated `(matrix_dim, 8, 128)` per-device input, so
+  runs on a replicated `(matrix_dim, sublane_count, 128)` per-device input, so
   `matrix_dim` and `shard_size_mib` describe the per-device input for every
   op. `setup()` runs `_build_mesh()`, then `_resolve_matrix_dim()`, then
   `_setup_jit_fn()`. A concrete benchmark combines an op with a topology base,
@@ -571,8 +570,8 @@ class BaseCollectiveBenchmark(
     return jax.named_scope(constants.MARKER)
 
   def _get_input_shape(self) -> tuple[int, ...]:
-    """Returns the per-device input shape, `(matrix_dim, 8, 128)`."""
-    return (self.config.matrix_dim, _BASE_N, _BASE_K)
+    """Returns the per-device input shape, `(matrix_dim, sublane_count, 128)`."""
+    return (self.config.matrix_dim, self.hardware_spec.sublane_count, _BASE_K)
 
   def _get_input_sharding(self) -> jax.sharding.NamedSharding:
     """Returns the input sharding: replicated, a full input on every device."""
@@ -1339,7 +1338,7 @@ class DcnAllToAllBenchmark(
 ):
   """Benchmarks multi-slice DCN AllToAll latency and bandwidth.
 
-  Each device splits its `(matrix_dim, 8, 128)` buffer into `num_slices`
+  Each device splits its `(matrix_dim, sublane_count, 128)` buffer into `num_slices`
   chunks along axis 0 and exchanges one chunk with the device at the same ICI
   position in every other slice, so it sends `(num_slices - 1) / num_slices`
   of its buffer over DCN. When `matrix_dim` is not divisible by `num_slices`,
@@ -1357,8 +1356,8 @@ class ReduceScatterBenchmark(
 ):
   """[EXPERIMENTAL] Benchmarks the latency and bandwidth of jax.lax.psum_scatter across devices.
 
-  Each device reduces its replicated `(matrix_dim, 8, 128)` input across the
-  replica group and keeps one `(matrix_dim / R, 8, 128)` chunk of the result,
+  Each device reduces its replicated `(matrix_dim, sublane_count, 128)` input across the
+  replica group and keeps one `(matrix_dim / R, sublane_count, 128)` chunk of the result,
   so `matrix_dim` must be a multiple of R (the base class floors it).
   """
 

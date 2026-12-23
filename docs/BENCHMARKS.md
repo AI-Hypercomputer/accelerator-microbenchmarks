@@ -627,9 +627,11 @@ determines external ICI link traffic:
 
 **3. Tensor Shape & Per-Device Shard (`matrix_dim` → `shard_size_mib`):**
 
-`matrix_dim` defines a 3D per-device tensor `(matrix_dim, 8, 128)` with byte
-size `S = matrix_dim × 8 × 128 × dtype_bytes` (`shard_size_mib = S / 2^20`; for
-`bfloat16`, `matrix_dim: 1024` → `2.00 MiB`, `8192` → `16.00 MiB`).
+`matrix_dim` defines a 3D per-device tensor `(matrix_dim, sublane_count, 128)`
+with byte size `S = matrix_dim × sublane_count × 128 × dtype_bytes`
+(`shard_size_mib = S / 2^20`; `sublane_count` comes from `HardwareSpec` and
+defaults to `8`, so for `bfloat16` on 8-sublane targets `matrix_dim: 1024` →
+`2.00 MiB`, `8192` → `16.00 MiB`).
 
 **4. Mesh Device Placement (`device_placement`, when `mesh_shape` is set):**
 
@@ -647,7 +649,7 @@ size `S = matrix_dim × 8 × 128 × dtype_bytes` (`shard_size_mib = S / 2^20`; f
 | `mesh_shape` | `Optional[str]` | `None` | All ICI Collectives | Logical mesh `'DxDyDz'` or `'DxDy'` (e.g., `"2x4x4"`). Defaults to a 1D mesh over all devices if `None`; an invalid shape logs a warning and falls back to the 1D mesh. |
 | `device_placement` | `str` | `"mesh_utils"` | All ICI Collectives | `"mesh_utils"` (topology-aware) or `"id_sorted"` (sorted by `device.id`). Ignored when `mesh_shape` is `None`. |
 | `sharding_strategy` | `Optional[str]` | `None` | All ICI Collectives | Active collective axis pattern matching `mesh_shape` dimensionality (axes `> 1` participate; defaults to all mesh axes if `None`). Ignored when `mesh_shape` is `None`. |
-| `matrix_dim` | `int` | `1024` | All ICI Collectives | Leading dimension of `(matrix_dim, 8, 128)`. `all_to_all` and `reduce_scatter` floor `matrix_dim` to a multiple of `R` (raise `ValueError` if `< R`) and report the input as `requested_matrix_dim`. |
+| `matrix_dim` | `int` | `1024` | All ICI Collectives | Leading dimension of `(matrix_dim, sublane_count, 128)`. `all_to_all` and `reduce_scatter` floor `matrix_dim` to a multiple of `R` (raise `ValueError` if `< R`) and report the input as `requested_matrix_dim`. |
 | `dtype` | `str` | `"bfloat16"` | All ICI Collectives | Element dtype (e.g., `bfloat16`, `float32`; `all_reduce` requires integer or floating). |
 | `reduce_op` | `str` | `"sum"` | `all_reduce` only | Reduction operator (`"sum"`, `"mean"`, `"max"`, `"min"`). |
 | `seed` | `int` | `0` | All ICI Collectives | PRNG seed for tensor initialization. |
@@ -689,10 +691,10 @@ and $$C$$ sending rings per chip ($$2$$ for `parallel` dual-device, else $$1$$;
 Benchmarks distributed sum reduction + scatter
 (`jax.lax.psum_scatter(..., tiled=True)`) across active ICI mesh axes
 (`sharding_strategy`). Each participating device holds the same per-device
-input `(matrix_dim, 8, 128)` as the other collectives (byte size $$S$$ from
-§2.5) and keeps one reduced `(matrix_dim / R, 8, 128)` output chunk (where
-$$R$$ is `replica_group_rank`), so `matrix_dim` is floored to a multiple of
-$$R$$.
+input `(matrix_dim, sublane_count, 128)` as the other collectives (byte size
+$$S$$ from §2.5) and keeps one reduced `(matrix_dim / R, sublane_count, 128)`
+output chunk (where $$R$$ is `replica_group_rank`), so `matrix_dim` is floored
+to a multiple of $$R$$.
 
 **Parameters:**
 
@@ -701,7 +703,7 @@ $$R$$.
 | `mesh_shape` | `Optional[str]` | `None` | Logical TPU mesh dimensions `'DxDyDz'` or `'DxDy'` (defaults to 1D mesh over all devices if `None`). |
 | `device_placement` | `str` | `"mesh_utils"` | `"mesh_utils"` or `"id_sorted"` (ignored when `mesh_shape` is `None`). |
 | `sharding_strategy` | `Optional[str]` | `None` | Active collective axis pattern matching `mesh_shape` dimensionality (axes `> 1` participate; ignored when `mesh_shape` is `None`). |
-| `matrix_dim` | `int` | `1024` | Leading dimension of the per-device input `(matrix_dim, 8, 128)`. Floored to a multiple of $$R$$ (raises `ValueError` if `< R`); the configured value is reported as `requested_matrix_dim`. |
+| `matrix_dim` | `int` | `1024` | Leading dimension of the per-device input `(matrix_dim, sublane_count, 128)`. Floored to a multiple of $$R$$ (raises `ValueError` if `< R`); the configured value is reported as `requested_matrix_dim`. |
 | `dtype` | `str` | `"bfloat16"` | Element dtype (integer or floating non-sub-byte dtypes, e.g., `bfloat16`, `float32`, `int32`; always sum reduction, no `reduce_op`). |
 | `seed` | `int` | `0` | PRNG seed for tensor initialization. |
 
@@ -732,8 +734,8 @@ $$R$$.
 
 - **Operation**: Evaluates cross-slice Data Center Network (DCN) collectives
     over a 2D `("dcn", "ici")` mesh across `R = num_slices >= 2` equal-size TPU
-    slices (each device exchanges `(matrix_dim, 8, 128)` shards with the device
-    at the same ICI coordinate in every other slice). Canonical
+    slices (each device exchanges `(matrix_dim, sublane_count, 128)` shards with
+    the device at the same ICI coordinate in every other slice). Canonical
     `dcn_all_reduce` and `dcn_all_gather` configs enable `xprof_timing: true`
     with `xprof_device_timing_aggregation: local_slowest_per_step`
     (`dcn_all_to_all` keeps `xprof_timing: false`). All DCN collectives require

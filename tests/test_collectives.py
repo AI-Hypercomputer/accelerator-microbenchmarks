@@ -139,8 +139,8 @@ _HEAD_FIELD_SPEC: dict[str, tuple[object, dict[str, object]]] = {
             "min": 1,
             "help": (
                 "Leading dimension of the replicated per-device input"
-                " (matrix_dim, 8, 128). Ops that split it across the replica"
-                " group floor it to a multiple of the group size."
+                " (matrix_dim, sublane_count, 128). Ops that split it across"
+                " the replica group floor it to a multiple of the group size."
             ),
         },
     ),
@@ -522,6 +522,18 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
     (data,) = bm.generate_inputs()
     self.assertEqual(data.shape, (64, 8, 128))
     self.assertEqual(data.dtype, jnp.dtype(dtype))
+
+  def test_input_shape_uses_hardware_spec_sublane_count(self):
+    """Verify collective input shape and byte size use hardware sublane_count."""
+    spec_16 = dataclasses.replace(system.TPU7X_HARDWARE_SPEC, sublane_count=16)
+    config = collectives.ReduceScatterParams(matrix_dim=64, dtype="bfloat16")
+    bm = collectives.ReduceScatterBenchmark(
+        config=config, hardware_spec=spec_16, mesh=self.mock_mesh
+    )
+    bm.setup()
+    (data,) = bm.generate_inputs()
+    self.assertEqual(data.shape, (64, 16, 128))
+    self.assertEqual(bm._get_shard_size_bytes(), 64 * 16 * 128 * 2)  # pylint: disable=protected-access
 
   @parameterized.named_parameters(
       ("sum", "sum", 4.0),
@@ -1348,7 +1360,12 @@ class CollectivesBenchmarkTest(parameterized.TestCase):
     self.assertIs(type(metadata["replica_group_type"]), str)
     self.assertLen(ids, metadata["replica_group_rank"])
     sending_devices_per_chip = 2 if expected_group_type == "parallel" else 1
-    local_bytes = 1024 * collectives._BASE_N * collectives._BASE_K * 4  # pylint: disable=protected-access
+    local_bytes = (
+        1024
+        * system.TPU7X_HARDWARE_SPEC.sublane_count
+        * collectives._BASE_K  # pylint: disable=protected-access
+        * 4
+    )
     self.assertEqual(
         metadata["transfer_size_per_chip_mib"],
         local_bytes
