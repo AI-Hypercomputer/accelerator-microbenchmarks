@@ -5,9 +5,11 @@ All notable user-facing changes to TPUMS, newest first. Versions follow
 
 ## [Unreleased]
 
-First release of the redesigned TPUMS. It replaces the v1 scripts, kept at tag
-`v1.1-legacy` and branch `main_legacy`. Configs, CLI, and output columns are not
-compatible with v1.
+## [0.1.0] - 2026-12-30
+
+First release of the redesigned TPUMS. It replaces the legacy scripts, kept at
+tag `legacy` and branch `main_legacy`. Configs, CLI, and output columns are not
+compatible with the legacy scripts.
 
 - `tpums` CLI: `platform describe`, `benchmark list`, `benchmark run`,
   `benchmark run-config`, parameter sweeps, and custom XLA flags.

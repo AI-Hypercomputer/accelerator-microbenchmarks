@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "accelerator_microbenchmarks"
-version = "2.0"
-description = "Clean, modular, and high-fidelity JAX microbenchmarks for TPU/GPU."
+version = "0.1.0"
+description = "Clean, modular, and high-fidelity JAX microbenchmarks for TPU."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
