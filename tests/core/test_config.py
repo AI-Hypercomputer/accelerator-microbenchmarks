@@ -23,7 +23,7 @@ _EXCLUDED_CONFIG_PREFIXES: tuple[str, ...] = ()
 def _find_all_benchmark_configs() -> list[tuple[str, str]]:
   """Discovers all benchmark YAML config files packaged in test runfiles or repo."""
   configs_dir = os.path.normpath(
-      os.path.join(os.path.dirname(__file__), "..", "configs")
+      os.path.join(os.path.dirname(__file__), "..", "..", "configs")
   )
   if not os.path.isdir(configs_dir):
     raise FileNotFoundError(f"Benchmark configs not found at {configs_dir}.")
@@ -826,7 +826,7 @@ benchmark:
           ("http://", "https://")
       ):
         rel_resolved = os.path.normpath(
-            os.path.join(os.path.dirname(__file__), "..", csv_path)
+            os.path.join(os.path.dirname(__file__), "..", "..", csv_path)
         )
         if os.path.exists(rel_resolved):
           return real_load_csv(rel_resolved)
@@ -971,7 +971,7 @@ benchmark:
   def test_collective_configs_xprof_device_timing_aggregation(self):
     """Verifies collective configs set global_slowest_per_step on multi-host ICI, local_slowest_per_step on DCN all-reduce and all-gather, and None on single-host ICI."""
     configs_root = os.path.normpath(
-        os.path.join(os.path.dirname(__file__), "..", "configs")
+        os.path.join(os.path.dirname(__file__), "..", "..", "configs")
     )
     tpu7x_collectives = (
         "all_gather.yaml",
@@ -1033,6 +1033,7 @@ benchmark:
     config_path = os.path.normpath(
         os.path.join(
             os.path.dirname(__file__),
+            "..",
             "..",
             "configs",
             "tpu7x",

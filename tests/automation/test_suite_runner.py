@@ -24,7 +24,7 @@ from automation import suite_runner
 from automation import utils
 from automation import workload_submitter
 
-_CONFIG_DIR = str(pathlib.Path(__file__).parent.parent / "configs" / "tpu7x")
+_CONFIG_DIR = str(pathlib.Path(__file__).parents[2] / "configs" / "tpu7x")
 
 
 class SuiteRunnerTest(parameterized.TestCase):

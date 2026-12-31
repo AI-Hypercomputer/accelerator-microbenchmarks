@@ -122,7 +122,9 @@ class TestRunner(parameterized.TestCase):
 
   def test_validate_op_flags_yaml_files(self):
     """Validates all op_flags YAML files using get_op_flags_and_env."""
-    repo_root = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
+    repo_root = os.path.normpath(
+        os.path.join(os.path.dirname(__file__), "..", "..")
+    )
     op_flags_files = [
         "src/accelerator_microbenchmarks/op_flags.yaml",
     ]
@@ -139,7 +141,9 @@ class TestRunner(parameterized.TestCase):
   def test_op_flags_yaml_keys_match_benchmark_registry(self):
     """Verifies op_flags.yaml keys match registered benchmarks."""
     benchmark_loader.load_all_benchmarks()
-    repo_root = os.path.normpath(os.path.join(os.path.dirname(__file__), ".."))
+    repo_root = os.path.normpath(
+        os.path.join(os.path.dirname(__file__), "..", "..")
+    )
     flags_path = os.path.join(
         repo_root, "src/accelerator_microbenchmarks/op_flags.yaml"
     )
