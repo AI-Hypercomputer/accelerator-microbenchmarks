@@ -1016,20 +1016,30 @@ class BaseBenchmark(Generic[TConfig], abc.ABC):
         )
     return metrics
 
-  def run(self) -> BenchmarkResult:
+  def run(
+      self,
+      platform_info: Optional[platform.PlatformInfo] = None,
+  ) -> BenchmarkResult:
     """Standard orchestration flow for a benchmark.
 
     Always calls teardown() afterwards, even if the run raises.
+
+    Args:
+      platform_info: Optional pre-captured platform description from the runner.
+        When omitted, `BaseBenchmark` captures it via `get_platform_info()`.
 
     Returns:
       The consolidated BenchmarkResult of the run.
     """
     try:
-      return self._run()
+      return self._run(platform_info)
     finally:
       self.teardown()
 
-  def _run(self) -> BenchmarkResult:
+  def _run(
+      self,
+      platform_info: Optional[platform.PlatformInfo] = None,
+  ) -> BenchmarkResult:
     """Runs setup, warmup, measurement, and metric finalization."""
     if self.xprof_config and self.xprof_config.xprof_timing:
       self._validate_device_timing_aggregation()
@@ -1174,7 +1184,11 @@ class BaseBenchmark(Generic[TConfig], abc.ABC):
         # TODO(simonleesyuan): Platform description is independent of benchmark
         # execution logic; move platform_info capture out of BaseBenchmark into
         # the runner orchestrator.
-        platform_info=platform.get_platform_info(),
+        platform_info=(
+            platform_info
+            if platform_info is not None
+            else platform.get_platform_info()
+        ),
         hardware_spec=self.hardware_spec,
         xla_flags=os.environ.get("XLA_FLAGS", ""),
         libtpu_init_args=os.environ.get("LIBTPU_INIT_ARGS", ""),

@@ -279,7 +279,7 @@ def run_benchmarks(
         )
         run_id = benchmark_instance.get_run_identifier()
         print(f"\nRunning [{idx}/{total_cases}] {task_name} ({run_id})...")
-        result = benchmark_instance.run()
+        result = benchmark_instance.run(platform_info=platform_info)
         all_results.append(result)
         print(
             f"Success [{idx}/{total_cases}] {task_name}. Metrics:"

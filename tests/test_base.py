@@ -691,7 +691,7 @@ class BaseBenchmarkTest(absltest.TestCase):
     ):
       with self.assertRaisesRegex(RuntimeError, "run failed"):
         bm.run()
-    mock_run.assert_called_once_with()
+    mock_run.assert_called_once_with(None)
     mock_teardown.assert_called_once_with()
 
   def test_default_get_arithmetic_intensity_raises_not_implemented_error(self):
